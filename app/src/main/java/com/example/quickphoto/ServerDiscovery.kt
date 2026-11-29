@@ -18,13 +18,13 @@ fun parseDiscoveryResponse(payload: String, sender: String): DiscoveredServer? {
   return match.groupValues[1].toIntOrNull()?.takeIf { it in 1..65535 }?.let { DiscoveredServer(sender, it) }
 }
 
-suspend fun discoverServer(context: Context): DiscoveredServer? = withContext(Dispatchers.IO) {
+suspend fun discoverServer(context: Context, timeoutMs: Int = 2500): DiscoveredServer? = withContext(Dispatchers.IO) {
   val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
   @Suppress("DEPRECATION") val lock = wifi.createMulticastLock("quick-photo-discovery").apply { setReferenceCounted(false); acquire() }
   try {
     DatagramSocket().use { socket ->
       socket.broadcast = true
-      socket.soTimeout = 2500
+      socket.soTimeout = timeoutMs.coerceIn(1000, 15000)
       val request = DISCOVERY_REQUEST.toByteArray()
       socket.send(DatagramPacket(request, request.size, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT))
       val buffer = ByteArray(512)

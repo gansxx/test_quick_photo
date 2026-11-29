@@ -18,4 +18,14 @@ class ServerConfigTest {
     val discovered = parseDiscoveryResponse("""{"service":"quick-photo","port":3000}""", "192.168.31.8")
     assertEquals(DiscoveredServer("192.168.31.8", 3000), discovered)
   }
+
+  @Test
+  fun networkTimeoutClampingAndParsing() {
+    assertEquals(MIN_NETWORK_TIMEOUT_SECONDS, clampNetworkTimeoutSeconds(0))
+    assertEquals(MAX_NETWORK_TIMEOUT_SECONDS, clampNetworkTimeoutSeconds(500))
+    assertEquals(30, clampNetworkTimeoutSeconds(30))
+    assertEquals(45, parseNetworkTimeoutSeconds(" 45 "))
+    assertEquals(DEFAULT_NETWORK_TIMEOUT_SECONDS, parseNetworkTimeoutSeconds("invalid"))
+    assertEquals(MIN_NETWORK_TIMEOUT_SECONDS, parseNetworkTimeoutSeconds("1"))
+  }
 }

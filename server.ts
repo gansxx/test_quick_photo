@@ -4,7 +4,7 @@ import dgram from "node:dgram"
 import os from "node:os"
 import path from "node:path"
 import { readFile } from "node:fs/promises"
-import { contentTypeFor, isSafeFilename, listUploadedFiles } from "./server-lib/files.ts"
+import { cleanupJpgFiles, contentTypeFor, isSafeFilename, listUploadedFiles } from "./server-lib/files.ts"
 import { saveFileBuffer, savePhotoBuffer } from "./server-lib/upload.ts"
 import { getLatestClipboard, listClipboardHistory, setClipboard } from "./server-lib/clipboard.ts"
 import {
@@ -16,7 +16,7 @@ import {
   listDevices,
   waitForInboxUpdate,
 } from "./server-lib/transfers.ts"
-import { getServerSettings, updateServerSettings } from "./server-lib/settings.ts"
+import { getServerSettings, type ServerSettings, updateServerSettings } from "./server-lib/settings.ts"
 
 const PORT = Number(
   process.env.QUICK_PHOTO_PORT ?? process.env.DEFAULT_APP_PORT ?? 3000
@@ -232,15 +232,33 @@ app.get("/api/settings", async (_, res) => {
 
 app.post("/api/settings", async (req, res) => {
   try {
-    const body = (req.body ?? {}) as { copyUploadedImageToClipboard?: boolean }
+    const body = (req.body ?? {}) as Partial<ServerSettings>
     const settings = await updateServerSettings({
       copyUploadedImageToClipboard: body.copyUploadedImageToClipboard,
+      autoDeleteJpgEnabled: body.autoDeleteJpgEnabled,
+      autoDeleteJpgMaxCount: body.autoDeleteJpgMaxCount,
+      autoDeleteJpgMaxAgeHours: body.autoDeleteJpgMaxAgeHours,
     })
-    res.json({ ok: true, settings })
+    const cleanup = settings.autoDeleteJpgEnabled
+      ? await cleanupJpgFiles().catch(() => null)
+      : null
+    res.json({ ok: true, settings, ...(cleanup ? { cleanup } : {}) })
   } catch (err: unknown) {
     res.status(400).json({
       ok: false,
       error: err instanceof Error ? err.message : "保存配置失败",
+    })
+  }
+})
+
+app.post("/api/files/cleanup-jpg", async (_, res) => {
+  try {
+    const result = await cleanupJpgFiles({ force: true })
+    res.json({ ok: true, ...result })
+  } catch (err: unknown) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : "清理 JPG 文件失败",
     })
   }
 })
@@ -289,6 +307,11 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Quick Photo server listening on http://0.0.0.0:${PORT}`)
     startUdpDiscovery()
+    void cleanupJpgFiles().catch(() => undefined)
+    const timer = setInterval(() => {
+      void cleanupJpgFiles().catch(() => undefined)
+    }, 10 * 60 * 1000)
+    timer.unref()
   })
 }
 

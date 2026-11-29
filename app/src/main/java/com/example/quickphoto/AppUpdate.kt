@@ -81,12 +81,10 @@ fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
 fun checkGitHubReleaseUpdate(
   releaseUrl: String,
   currentVersion: String,
-  preferDevApk: Boolean = false
+  preferDevApk: Boolean = false,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS
 ): UpdateCheckResult = try {
-  val client = OkHttpClient.Builder()
-    .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(15, TimeUnit.SECONDS)
-    .build()
+  val client = createHttpClient(timeoutSeconds)
 
   val request = Request.Builder()
     .url(releaseUrl)
@@ -164,13 +162,16 @@ fun checkGitHubReleaseUpdate(
 fun downloadReleaseApk(
   context: Context,
   asset: ReleaseAsset,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS,
   onProgress: (progress: Float, downloaded: Long, total: Long) -> Unit
 ): Result<File> = runCatching {
   if (asset.downloadUrl.isBlank()) error("APK 下载链接无效")
 
+  val safeTimeout = clampNetworkTimeoutSeconds(timeoutSeconds).toLong()
   val client = OkHttpClient.Builder()
-    .connectTimeout(20, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
+    .connectTimeout(safeTimeout, TimeUnit.SECONDS)
+    .writeTimeout(safeTimeout, TimeUnit.SECONDS)
+    .readTimeout(maxOf(safeTimeout, 60L), TimeUnit.SECONDS)
     .followRedirects(true)
     .followSslRedirects(true)
     .build()

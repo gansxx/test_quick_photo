@@ -70,6 +70,7 @@ private const val RETENTION_LOCATION = "retention_location"
 private const val TRANSFER_DEVICE_ID = "transfer_device_id"
 private const val RECEIVE_SAVE_LOCATION = "receive_save_location"
 private const val GITHUB_RELEASE_URL = "github_release_url"
+private const val NETWORK_TIMEOUT_SECONDS = "network_timeout_seconds"
 
 private data class ExternalCameraApp(val component: ComponentName?, val label: String, val packageName: String? = null) {
   val preferenceValue: String? get() = component?.flattenToString()
@@ -103,6 +104,7 @@ fun QuickPhotoApp(
   val prefs = remember { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
   var host by remember { mutableStateOf(prefs.getString(HOST, "10.0.2.2") ?: "10.0.2.2") }
   var port by remember { mutableStateOf(prefs.getString(PORT, "3000") ?: "3000") }
+  var networkTimeoutSeconds by remember { mutableIntStateOf(clampNetworkTimeoutSeconds(prefs.getInt(NETWORK_TIMEOUT_SECONDS, DEFAULT_NETWORK_TIMEOUT_SECONDS))) }
   var settingsOpen by remember { mutableStateOf(false) }
   var receiverOpen by remember { mutableStateOf(false) }
   var clipboardOpen by remember { mutableStateOf(false) }
@@ -144,16 +146,16 @@ fun QuickPhotoApp(
     reviewOpen = false
     status = "正在上传…"
     val endpoint = config.uploadUrl()
-    DebugLogger.log("Starting upload to $endpoint")
-    scope.launch { status = withContext(Dispatchers.IO) { uploadPhoto(context, uri, endpoint) } }
+    DebugLogger.log("Starting upload to $endpoint (timeout=${networkTimeoutSeconds}s)")
+    scope.launch { status = withContext(Dispatchers.IO) { uploadPhoto(context, uri, endpoint, networkTimeoutSeconds) } }
   }
 
   fun testServer() {
     val config = parseServerConfig(host, port)
     if (config == null) { testStatus = "请先填写有效的服务器地址和端口"; return }
     testStatus = "正在测试服务器…"
-    DebugLogger.log("Testing server at ${config.healthUrl()}")
-    scope.launch { testStatus = withContext(Dispatchers.IO) { testServerHealth(config) } }
+    DebugLogger.log("Testing server at ${config.healthUrl()} (timeout=${networkTimeoutSeconds}s)")
+    scope.launch { testStatus = withContext(Dispatchers.IO) { testServerHealth(config, networkTimeoutSeconds) } }
   }
 
   val fileUploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -161,7 +163,7 @@ fun QuickPhotoApp(
       val config = parseServerConfig(host, port)
       if (config == null) status = "服务器地址或端口无效" else {
         status = "正在上传文件…"
-        scope.launch { status = withContext(Dispatchers.IO) { uploadGenericFile(context, it, "http://${config.host}:${config.port}/api/upload-file") } }
+        scope.launch { status = withContext(Dispatchers.IO) { uploadGenericFile(context, it, "http://${config.host}:${config.port}/api/upload-file", networkTimeoutSeconds) } }
       }
     }
   }
@@ -246,7 +248,7 @@ fun QuickPhotoApp(
       val targetUrl = normalizeGitHubReleaseUrl(githubReleaseUrl)
       DebugLogger.log("Checking update from $targetUrl")
       val result = withContext(Dispatchers.IO) {
-        checkGitHubReleaseUpdate(targetUrl, BuildConfig.VERSION_NAME, BuildConfig.DEBUG)
+        checkGitHubReleaseUpdate(targetUrl, BuildConfig.VERSION_NAME, BuildConfig.DEBUG, networkTimeoutSeconds)
       }
       updateChecking = false
       updateCheckResult = result
@@ -263,7 +265,7 @@ fun QuickPhotoApp(
     updateProgress = 0f
     scope.launch {
       val downloadRes = withContext(Dispatchers.IO) {
-        downloadReleaseApk(context, asset) { progress, _, _ ->
+        downloadReleaseApk(context, asset, networkTimeoutSeconds) { progress, _, _ ->
           updateProgress = progress
         }
       }
@@ -311,7 +313,7 @@ fun QuickPhotoApp(
       OutlinedButton(onClick = {
         status = "正在搜索局域网服务器…"; DebugLogger.log("Broadcasting server discovery request")
         scope.launch {
-          val server = discoverServer(context)
+          val server = discoverServer(context, (networkTimeoutSeconds * 1000).coerceIn(2500, 10000))
           if (server == null) { status = "未发现服务器；请确认服务端已运行，并与手机在同一局域网"; DebugLogger.log("Discovery timed out") }
           else { host = server.host; port = server.port.toString(); prefs.edit().putString(HOST, host).putString(PORT, port).apply(); status = "已发现服务器：${server.host}:${server.port}"; DebugLogger.log("Discovered ${server.host}:${server.port}") }
         }
@@ -325,8 +327,10 @@ fun QuickPhotoApp(
   }
 
   if (reviewOpen && photoUri != null) PhotoReviewDialog(photoUri!!, photoKind, { photoUri = it }, { upload(photoUri!!) }, { reviewOpen = false; startSelectedCapture() }, { reviewOpen = false; status = "已取消上传" })
-  if (settingsOpen) ServerSettingsDialog(host, port, captureMode, externalCameraApps, externalCameraComponent, retentionLimit, retentionLocation, receiveSaveLocation, githubReleaseUrl, testStatus, { host = it }, { port = it.filter(Char::isDigit) }, { captureMode = it }, { externalCameraComponent = it }, { retentionLimit = it }, { retentionLocation = it }, { receiveSaveLocation = it }, { githubReleaseUrl = it }, ::testServer, { checkUpdate(true) }, {
-    val editor = prefs.edit().putString(HOST, host).putString(PORT, port).putString(CAPTURE_MODE, captureMode.preferenceValue)
+  if (settingsOpen) ServerSettingsDialog(host, port, networkTimeoutSeconds, captureMode, externalCameraApps, externalCameraComponent, retentionLimit, retentionLocation, receiveSaveLocation, githubReleaseUrl, testStatus, { host = it }, { port = it.filter(Char::isDigit) }, { networkTimeoutSeconds = clampNetworkTimeoutSeconds(it) }, { captureMode = it }, { externalCameraComponent = it }, { retentionLimit = it }, { retentionLocation = it }, { receiveSaveLocation = it }, { githubReleaseUrl = it }, ::testServer, { checkUpdate(true) }, {
+    val safeTimeout = clampNetworkTimeoutSeconds(networkTimeoutSeconds)
+    networkTimeoutSeconds = safeTimeout
+    val editor = prefs.edit().putString(HOST, host).putString(PORT, port).putInt(NETWORK_TIMEOUT_SECONDS, safeTimeout).putString(CAPTURE_MODE, captureMode.preferenceValue)
     if (externalCameraComponent == null) editor.remove(EXTERNAL_CAMERA_COMPONENT) else editor.putString(EXTERNAL_CAMERA_COMPONENT, externalCameraComponent)
     editor.putInt(RETENTION_LIMIT, retentionLimit).putString(RETENTION_LOCATION, retentionLocation.preferenceValue).putString(RECEIVE_SAVE_LOCATION, receiveSaveLocation.preferenceValue).putString(GITHUB_RELEASE_URL, githubReleaseUrl)
     editor.apply()
@@ -335,8 +339,8 @@ fun QuickPhotoApp(
     Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
   }, { settingsOpen = false })
   if (BuildConfig.DEBUG && debugOpen) DebugLogDialog(debugLogs, { debugOpen = false })
-  if (receiverOpen) FileReceiverDialog(host, port, transferDeviceId, Build.MODEL ?: "Android", receiveSaveLocation, { receiverOpen = false })
-  if (clipboardOpen) ClipboardDialog(host, port, { clipboardOpen = false })
+  if (receiverOpen) FileReceiverDialog(host, port, networkTimeoutSeconds, transferDeviceId, Build.MODEL ?: "Android", receiveSaveLocation, { receiverOpen = false })
+  if (clipboardOpen) ClipboardDialog(host, port, networkTimeoutSeconds, { clipboardOpen = false })
   if (updateOpen) UpdateDialog(updateCheckResult, updateChecking, updateDownloading, updateProgress, { checkUpdate(true) }, ::downloadAndInstall, { url ->
     try {
       context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -347,7 +351,7 @@ fun QuickPhotoApp(
 }
 
 @Composable
-private fun FileReceiverDialog(host: String, port: String, deviceId: String, deviceName: String, saveLocation: ReceiveSaveLocation, onDismiss: () -> Unit) {
+private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds: Int, deviceId: String, deviceName: String, saveLocation: ReceiveSaveLocation, onDismiss: () -> Unit) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   var files by remember { mutableStateOf<List<RemoteDelivery>>(emptyList()) }
@@ -357,14 +361,14 @@ private fun FileReceiverDialog(host: String, port: String, deviceId: String, dev
     val config = configOrNull() ?: run { status = "服务器地址或端口无效"; return }
     status = "正在读取文件列表…"
     scope.launch {
-      val result = withContext(Dispatchers.IO) { heartbeatAndFetchInbox(config, deviceId, deviceName) }
+      val result = withContext(Dispatchers.IO) { heartbeatAndFetchInbox(config, deviceId, deviceName, networkTimeoutSeconds) }
       result.fold({ received -> files = received; status = "已读取 ${received.size} 个文件" }, { error -> status = "读取失败：${error.message ?: "网络错误"}" })
     }
   }
-  LaunchedEffect(host, port, deviceId) {
+  LaunchedEffect(host, port, deviceId, networkTimeoutSeconds) {
     refresh()
     while (true) {
-      configOrNull()?.let { config -> withContext(Dispatchers.IO) { waitForServerNotification(config, deviceId) } } ?: delay(5_000)
+      configOrNull()?.let { config -> withContext(Dispatchers.IO) { waitForServerNotification(config, deviceId, networkTimeoutSeconds) } } ?: delay(5_000)
       refresh()
     }
   }
@@ -379,7 +383,7 @@ private fun FileReceiverDialog(host: String, port: String, deviceId: String, dev
             val config = configOrNull()
             if (config == null) status = "服务器地址或端口无效" else {
               status = "正在测试连接…"
-              scope.launch { status = withContext(Dispatchers.IO) { testServerHealth(config) } }
+              scope.launch { status = withContext(Dispatchers.IO) { testServerHealth(config, networkTimeoutSeconds) } }
             }
           }, modifier = Modifier.weight(1f)) { Text("测试连接") }
           Button(onClick = ::refresh, modifier = Modifier.weight(1f)) { Text("刷新文件") }
@@ -393,14 +397,14 @@ private fun FileReceiverDialog(host: String, port: String, deviceId: String, dev
             OutlinedButton(onClick = {
               val config = configOrNull() ?: return@OutlinedButton
               status = "正在接收 ${file.name}…"
-              scope.launch { status = withContext(Dispatchers.IO) { downloadDelivery(context, config, deviceId, file, saveLocation) } }
+              scope.launch { status = withContext(Dispatchers.IO) { downloadDelivery(context, config, deviceId, file, saveLocation, networkTimeoutSeconds) } }
             }, modifier = Modifier.weight(1f)) { Text("接收并保存") }
             if (file.contentType.startsWith("text/") || file.name.endsWith(".txt", ignoreCase = true) || file.name.contains("clipboard", ignoreCase = true)) {
               OutlinedButton(onClick = {
                 val config = configOrNull() ?: return@OutlinedButton
                 status = "正在读取文本…"
                 scope.launch {
-                  val text = withContext(Dispatchers.IO) { readDeliveryText(config, deviceId, file) }
+                  val text = withContext(Dispatchers.IO) { readDeliveryText(config, deviceId, file, networkTimeoutSeconds) }
                   if (text != null) {
                     setSystemClipboardText(context, text)
                     status = "已复制到手机剪贴板"
@@ -421,9 +425,9 @@ private fun FileReceiverDialog(host: String, port: String, deviceId: String, dev
   )
 }
 
-private fun readDeliveryText(config: ServerConfig, deviceId: String, file: RemoteDelivery): String? = try {
+private fun readDeliveryText(config: ServerConfig, deviceId: String, file: RemoteDelivery, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String? = try {
   val deliveryUrl = "http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/inbox/${Uri.encode(file.token)}"
-  OkHttpClient().newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
+  createHttpClient(timeoutSeconds).newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
     if (response.isSuccessful) response.body?.string() else null
   }
 } catch (_: Exception) { null }
@@ -432,6 +436,7 @@ private fun readDeliveryText(config: ServerConfig, deviceId: String, file: Remot
 private fun ClipboardDialog(
   host: String,
   port: String,
+  networkTimeoutSeconds: Int,
   onDismiss: () -> Unit
 ) {
   val context = LocalContext.current
@@ -448,7 +453,7 @@ private fun ClipboardDialog(
     loading = true
     status = "正在拉取服务器剪贴板…"
     scope.launch {
-      val res = withContext(Dispatchers.IO) { fetchClipboardFromServer(config) }
+      val res = withContext(Dispatchers.IO) { fetchClipboardFromServer(config, networkTimeoutSeconds) }
       loading = false
       res.fold(
         onSuccess = {
@@ -469,7 +474,7 @@ private fun ClipboardDialog(
     status = "正在发送到服务器…"
     scope.launch {
       val res = withContext(Dispatchers.IO) {
-        sendClipboardToServer(config, localText, Build.MODEL ?: "Android")
+        sendClipboardToServer(config, localText, Build.MODEL ?: "Android", networkTimeoutSeconds)
       }
       loading = false
       res.fold(
@@ -809,6 +814,7 @@ private fun cropDragMode(point: Offset, size: IntSize, left: Float, top: Float, 
 private fun ServerSettingsDialog(
   host: String,
   port: String,
+  networkTimeoutSeconds: Int,
   mode: CaptureMode,
   externalCameraApps: List<ExternalCameraApp>,
   externalCameraComponent: String?,
@@ -819,6 +825,7 @@ private fun ServerSettingsDialog(
   testStatus: String?,
   onHost: (String) -> Unit,
   onPort: (String) -> Unit,
+  onNetworkTimeoutSeconds: (Int) -> Unit,
   onMode: (CaptureMode) -> Unit,
   onExternalCamera: (String?) -> Unit,
   onRetentionLimit: (Int) -> Unit,
@@ -882,6 +889,24 @@ private fun ServerSettingsDialog(
       Text("HTTP 服务器", style = MaterialTheme.typography.titleSmall)
       OutlinedTextField(host, onHost, label = { Text("IP 地址或主机名") }, singleLine = true)
       OutlinedTextField(port, onPort, label = { Text("端口") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number))
+      Text("网络请求超时：$networkTimeoutSeconds 秒", style = MaterialTheme.typography.bodyMedium)
+      Text("用于上传、连接测试、剪贴板同步与文件下载超时（$MIN_NETWORK_TIMEOUT_SECONDS–$MAX_NETWORK_TIMEOUT_SECONDS 秒）。", style = MaterialTheme.typography.bodySmall)
+      Slider(
+        value = networkTimeoutSeconds.toFloat(),
+        onValueChange = { onNetworkTimeoutSeconds(clampNetworkTimeoutSeconds(it.toInt())) },
+        valueRange = MIN_NETWORK_TIMEOUT_SECONDS.toFloat()..MAX_NETWORK_TIMEOUT_SECONDS.toFloat()
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        listOf(5, 15, 30, 60).forEach { preset ->
+          OutlinedButton(
+            onClick = { onNetworkTimeoutSeconds(preset) },
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+          ) {
+            Text("${preset}秒")
+          }
+        }
+      }
       OutlinedButton(onClick = onTest, modifier = Modifier.fillMaxWidth()) { Text("测试服务器连接") }
       testStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
       HorizontalDivider()
@@ -942,13 +967,14 @@ private fun cropPhoto(context: Context, uri: Uri, left: Float, top: Float, right
 
 private data class RemoteDelivery(val token: String, val name: String, val bytes: Long, val contentType: String)
 
-private fun heartbeatAndFetchInbox(config: ServerConfig, deviceId: String, deviceName: String): Result<List<RemoteDelivery>> = runCatching {
+private fun heartbeatAndFetchInbox(config: ServerConfig, deviceId: String, deviceName: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): Result<List<RemoteDelivery>> = runCatching {
+  val client = createHttpClient(timeoutSeconds)
   val json = "{\"id\":${org.json.JSONObject.quote(deviceId)},\"name\":${org.json.JSONObject.quote(deviceName)}}"
   val jsonBody = json.toRequestBody("application/json".toMediaType())
-  OkHttpClient().newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices").post(jsonBody).build()).execute().use { response ->
+  client.newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices").post(jsonBody).build()).execute().use { response ->
     if (!response.isSuccessful) error("设备登记 HTTP ${response.code}")
   }
-  OkHttpClient().newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/inbox").get().build()).execute().use { response ->
+  client.newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/inbox").get().build()).execute().use { response ->
     if (!response.isSuccessful) error("HTTP ${response.code}")
     val entries = org.json.JSONObject(response.body?.string().orEmpty()).getJSONArray("deliveries")
     List(entries.length()) { index ->
@@ -958,16 +984,17 @@ private fun heartbeatAndFetchInbox(config: ServerConfig, deviceId: String, devic
   }
 }
 
-private fun downloadDelivery(context: Context, config: ServerConfig, deviceId: String, file: RemoteDelivery, saveLocation: ReceiveSaveLocation): String = try {
+private fun downloadDelivery(context: Context, config: ServerConfig, deviceId: String, file: RemoteDelivery, saveLocation: ReceiveSaveLocation, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
   val safeName = file.name.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[^a-zA-Z0-9._-]"), "_")
   if (safeName.isBlank()) return "接收失败：文件名无效"
+  val client = createHttpClient(timeoutSeconds)
   val deliveryUrl = "http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/inbox/${Uri.encode(file.token)}"
-  val bytes = OkHttpClient().newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
+  val bytes = client.newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
     if (!response.isSuccessful) return "接收失败：HTTP ${response.code}"
     response.body?.bytes() ?: return "接收失败：空响应"
   }
   val saved = saveReceivedFile(context, safeName, file.contentType, bytes, saveLocation) ?: return "接收失败：无法写入保存位置"
-  OkHttpClient().newCall(Request.Builder().url(deliveryUrl).delete().build()).execute().close()
+  client.newCall(Request.Builder().url(deliveryUrl).delete().build()).execute().close()
   "已保存到${saved}"
 } catch (error: Exception) { "接收失败：${error.message ?: "网络错误"}" }
 
@@ -1002,9 +1029,9 @@ private fun openReceiveFolder(context: Context, location: ReceiveSaveLocation) {
   } catch (_: Exception) { Toast.makeText(context, "无法打开文件管理器", Toast.LENGTH_SHORT).show() }
 }
 
-private fun waitForServerNotification(config: ServerConfig, deviceId: String): Boolean = try {
+private fun waitForServerNotification(config: ServerConfig, deviceId: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): Boolean = try {
   val url = "http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/events"
-  OkHttpClient.Builder().readTimeout(35, TimeUnit.SECONDS).build()
+  createHttpClient(timeoutSeconds, readTimeoutSeconds = maxOf(35, timeoutSeconds + 10))
     .newCall(Request.Builder().url(url).get().build()).execute().use { response ->
       response.isSuccessful && org.json.JSONObject(response.body?.string().orEmpty()).optBoolean("hasUpdates")
     }
@@ -1013,14 +1040,14 @@ private fun waitForServerNotification(config: ServerConfig, deviceId: String): B
 private fun formatFileBytes(bytes: Long): String =
   if (bytes < 1024 * 1024) "${(bytes + 1023) / 1024} KB" else String.format(Locale.US, "%.2f MB", bytes / 1024f / 1024f)
 
-private fun uploadGenericFile(context: Context, uri: Uri, endpoint: String): String = try {
+private fun uploadGenericFile(context: Context, uri: Uri, endpoint: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
   val name = queryDisplayName(context, uri) ?: "upload.bin"
   val temp = File.createTempFile("upload_", "_${name.takeLast(40)}", context.cacheDir)
   context.contentResolver.openInputStream(uri)?.use { input -> temp.outputStream().use(input::copyTo) } ?: return "无法读取文件"
   val type = context.contentResolver.getType(uri) ?: "application/octet-stream"
   val body = MultipartBody.Builder().setType(MultipartBody.FORM)
     .addFormDataPart("file", name, temp.asRequestBody(type.toMediaType())).build()
-  OkHttpClient().newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
+  createHttpClient(timeoutSeconds).newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
     if (response.isSuccessful) "文件已发送到服务器" else "文件上传失败：HTTP ${response.code}"
   }.also { temp.delete() }
 } catch (error: Exception) { "文件上传失败：${error.message ?: "网络错误"}" }
@@ -1030,18 +1057,18 @@ private fun queryDisplayName(context: Context, uri: Uri): String? =
     if (cursor.moveToFirst()) cursor.getString(0) else null
   }
 
-private fun uploadPhoto(context: Context, uri: Uri, endpoint: String): String = try {
+private fun uploadPhoto(context: Context, uri: Uri, endpoint: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
   val input = context.contentResolver.openInputStream(uri) ?: return "无法读取照片"
   val temp = File.createTempFile("upload_", ".jpg", context.cacheDir)
   input.use { source -> temp.outputStream().use { source.copyTo(it) } }
   val body = MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart("photo", temp.name, temp.asRequestBody("image/jpeg".toMediaType())).build()
-  OkHttpClient().newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
+  createHttpClient(timeoutSeconds).newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
     uploadStatus(response.code, response.body?.string().orEmpty()).also { DebugLogger.log("Upload completed: HTTP ${response.code}") }
   }.also { temp.delete() }
 } catch (e: Exception) { DebugLogger.log("Upload failed: ${e.javaClass.simpleName}"); "上传失败：${e.message ?: "网络错误"}" }
 
-private fun testServerHealth(config: ServerConfig): String = try {
-  OkHttpClient().newCall(Request.Builder().url(config.healthUrl()).get().build()).execute().use { response ->
+private fun testServerHealth(config: ServerConfig, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
+  createHttpClient(timeoutSeconds).newCall(Request.Builder().url(config.healthUrl()).get().build()).execute().use { response ->
     DebugLogger.log("Server health response: HTTP ${response.code}")
     serverTestStatus(response.code)
   }

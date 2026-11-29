@@ -86,6 +86,9 @@ export type ClipboardItem = {
 
 export type ServerSettings = {
   copyUploadedImageToClipboard: boolean
+  autoDeleteJpgEnabled: boolean
+  autoDeleteJpgMaxCount: number
+  autoDeleteJpgMaxAgeHours: number
 }
 
 export type RetainedPhoto = {

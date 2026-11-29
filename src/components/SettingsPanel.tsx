@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { Check, ExternalLink, RefreshCw, Terminal, Trash2, Wifi } from "lucide-react"
 import type {
   CaptureMode,
   PhotoRetentionLocation,
   ReceiveSaveLocation,
+  ServerSettings,
 } from "../lib/types"
 import {
   CAPTURE_MODE_OPTIONS,
@@ -71,10 +72,39 @@ export function SettingsPanel({
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
   const [logs, setLogs] = useState<string[]>(() => DebugLogger.getEntries())
 
+  const [serverSettingsLoaded, setServerSettingsLoaded] = useState(false)
+  const [autoDeleteJpgEnabled, setAutoDeleteJpgEnabled] = useState(false)
+  const [autoDeleteJpgMaxCount, setAutoDeleteJpgMaxCount] = useState(50)
+  const [autoDeleteJpgMaxAgeHours, setAutoDeleteJpgMaxAgeHours] = useState(24)
+  const [serverCleanupStatus, setServerCleanupStatus] = useState<string | null>(null)
+  const [serverCleanupBusy, setServerCleanupBusy] = useState(false)
+
   useEffect(() => {
     setHost(initialHost)
     setPort(initialPort)
   }, [initialHost, initialPort])
+
+  const loadServerCleanupSettings = useCallback(async (targetHost: string, targetPort: string) => {
+    const config = parseServerConfig(targetHost, targetPort)
+    if (!config) return
+    try {
+      const res = await fetch(buildApiUrl(config, "/api/settings"))
+      if (!res.ok) return
+      const data = (await res.json()) as { ok?: boolean; settings?: ServerSettings }
+      if (data.ok && data.settings) {
+        setAutoDeleteJpgEnabled(Boolean(data.settings.autoDeleteJpgEnabled))
+        setAutoDeleteJpgMaxCount(data.settings.autoDeleteJpgMaxCount ?? 50)
+        setAutoDeleteJpgMaxAgeHours(data.settings.autoDeleteJpgMaxAgeHours ?? 24)
+        setServerSettingsLoaded(true)
+      }
+    } catch {
+      // Ignore unreachable server while editing host/port
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadServerCleanupSettings(host, port)
+  }, [host, port, loadServerCleanupSettings])
 
   useEffect(() => {
     return DebugLogger.subscribe(setLogs)
@@ -117,7 +147,100 @@ export function SettingsPanel({
     DebugLogger.log(`Update check completed: ${res.kind}`)
   }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const saveServerCleanupSettings = async (silent = false): Promise<boolean> => {
+    const config = parseServerConfig(host, port)
+    if (!config) {
+      if (!silent) setServerCleanupStatus("请先填写有效的服务器地址和端口")
+      return false
+    }
+    if (!silent) {
+      setServerCleanupBusy(true)
+      setServerCleanupStatus("正在保存服务端 JPG 清理配置…")
+    }
+    try {
+      const res = await fetch(buildApiUrl(config, "/api/settings"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          autoDeleteJpgEnabled,
+          autoDeleteJpgMaxCount: Math.max(0, Math.min(10000, autoDeleteJpgMaxCount)),
+          autoDeleteJpgMaxAgeHours: Math.max(0, Math.min(8760, autoDeleteJpgMaxAgeHours)),
+        }),
+      })
+      const result = (await res.json()) as {
+        ok?: boolean
+        settings?: ServerSettings
+        cleanup?: { deletedCount: number; kept: number }
+        error?: string
+      }
+      if (res.ok && result.ok && result.settings) {
+        setAutoDeleteJpgEnabled(result.settings.autoDeleteJpgEnabled)
+        setAutoDeleteJpgMaxCount(result.settings.autoDeleteJpgMaxCount)
+        setAutoDeleteJpgMaxAgeHours(result.settings.autoDeleteJpgMaxAgeHours)
+        setServerSettingsLoaded(true)
+        const cleanupNote = result.cleanup
+          ? `；已清理 ${result.cleanup.deletedCount} 个 JPG，当前保留 ${result.cleanup.kept} 个`
+          : ""
+        setServerCleanupStatus(`服务端 JPG 清理配置已保存${cleanupNote}`)
+        DebugLogger.log(`Saved server JPG auto-delete settings${cleanupNote}`)
+        return true
+      }
+      if (!silent) setServerCleanupStatus(`保存失败：${result.error || `HTTP ${res.status}`}`)
+      return false
+    } catch (err: unknown) {
+      if (!silent) {
+        setServerCleanupStatus(`无法连接服务器：${err instanceof Error ? err.message : "网络错误"}`)
+      }
+      return false
+    } finally {
+      if (!silent) setServerCleanupBusy(false)
+    }
+  }
+
+  const handleRunCleanupNow = async () => {
+    const config = parseServerConfig(host, port)
+    if (!config) {
+      setServerCleanupStatus("请先填写有效的服务器地址和端口")
+      return
+    }
+    setServerCleanupBusy(true)
+    setServerCleanupStatus("正在按当前规则清理服务端 JPG…")
+    try {
+      const saved = await saveServerCleanupSettings(true)
+      if (!saved) {
+        setServerCleanupStatus("保存规则失败，请检查服务器连接")
+        return
+      }
+      const res = await fetch(buildApiUrl(config, "/api/files/cleanup-jpg"), {
+        method: "POST",
+      })
+      const data = (await res.json()) as {
+        ok?: boolean
+        deletedCount?: number
+        kept?: number
+        skipped?: boolean
+        error?: string
+      }
+      if (res.ok && data.ok) {
+        if (data.skipped) {
+          setServerCleanupStatus(`未执行删除（数量与时长上限均为 0），当前共有 ${data.kept ?? 0} 个 JPG`)
+        } else {
+          setServerCleanupStatus(
+            `清理完成：已删除 ${data.deletedCount ?? 0} 个 JPG，保留 ${data.kept ?? 0} 个`
+          )
+        }
+        DebugLogger.log(`Manual JPG cleanup finished: deleted=${data.deletedCount ?? 0}, kept=${data.kept ?? 0}`)
+      } else {
+        setServerCleanupStatus(`清理失败：${data.error || `HTTP ${res.status}`}`)
+      }
+    } catch (err: unknown) {
+      setServerCleanupStatus(`清理请求失败：${err instanceof Error ? err.message : "网络错误"}`)
+    } finally {
+      setServerCleanupBusy(false)
+    }
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     onSaveSettings({
       host,
@@ -128,6 +251,9 @@ export function SettingsPanel({
       receiveSaveLocation,
       githubReleaseUrl,
     })
+    if (serverSettingsLoaded) {
+      await saveServerCleanupSettings(true)
+    }
     setSavedNotice("设置已保存")
     setTimeout(() => setSavedNotice(null), 2500)
   }
@@ -309,6 +435,99 @@ export function SettingsPanel({
               测试服务器连接
             </button>
             {testStatus && <span className="text-xs text-slate-600">{testStatus}</span>}
+          </div>
+        </div>
+
+        {/* Server JPG Auto-Delete Management */}
+        <div className="space-y-3 border-t border-slate-100 pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">服务端 JPG 自动删除管理</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                仅针对服务端 uploads 目录下的 .jpg/.jpeg 文件生效（不影响定向投递文件与非 JPG 文件）。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadServerCleanupSettings(host, port)}
+              className="text-xs font-medium text-blue-600 hover:text-blue-700"
+            >
+              重新读取服务端配置
+            </button>
+          </div>
+
+          <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3.5 hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={autoDeleteJpgEnabled}
+              onChange={(e) => setAutoDeleteJpgEnabled(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <div>
+              <p className="text-sm font-medium text-slate-900">启用服务端 JPG 自动删除</p>
+              <p className="mt-0.5 text-xs text-slate-500">
+                开启后会在启动时、新照片上传后及每 10 分钟自动按下方规则清理超出限制的 JPG 文件。
+              </p>
+            </div>
+          </label>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700">
+                最多保留最新 JPG 数量（0 表示不限制）
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                value={autoDeleteJpgMaxCount}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value || "0", 10)
+                  setAutoDeleteJpgMaxCount(Number.isFinite(parsed) ? Math.max(0, Math.min(10000, parsed)) : 0)
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700">
+                自动删除超过时长（小时，0 表示不限制）
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={8760}
+                value={autoDeleteJpgMaxAgeHours}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value || "0", 10)
+                  setAutoDeleteJpgMaxAgeHours(Number.isFinite(parsed) ? Math.max(0, Math.min(8760, parsed)) : 0)
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={serverCleanupBusy}
+              onClick={() => void saveServerCleanupSettings(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Check className="h-3.5 w-3.5" />
+              保存服务端清理设置
+            </button>
+            <button
+              type="button"
+              disabled={serverCleanupBusy}
+              onClick={() => void handleRunCleanupNow()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              立即按规则清理
+            </button>
+            {serverCleanupStatus && (
+              <span className="text-xs text-slate-600">{serverCleanupStatus}</span>
+            )}
           </div>
         </div>
 

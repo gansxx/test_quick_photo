@@ -8,12 +8,48 @@ const execFileAsync = promisify(execFile)
 
 export type ServerSettings = {
   copyUploadedImageToClipboard: boolean
+  autoDeleteJpgEnabled: boolean
+  autoDeleteJpgMaxCount: number
+  autoDeleteJpgMaxAgeHours: number
 }
 
 const SETTINGS_FILE = ".quick-photo-settings.json"
 
-const DEFAULT_SETTINGS: ServerSettings = {
+export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   copyUploadedImageToClipboard: true,
+  autoDeleteJpgEnabled: false,
+  autoDeleteJpgMaxCount: 50,
+  autoDeleteJpgMaxAgeHours: 24,
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
+function normalizeServerSettings(raw: Partial<ServerSettings>): ServerSettings {
+  return {
+    copyUploadedImageToClipboard:
+      typeof raw.copyUploadedImageToClipboard === "boolean"
+        ? raw.copyUploadedImageToClipboard
+        : DEFAULT_SERVER_SETTINGS.copyUploadedImageToClipboard,
+    autoDeleteJpgEnabled:
+      typeof raw.autoDeleteJpgEnabled === "boolean"
+        ? raw.autoDeleteJpgEnabled
+        : DEFAULT_SERVER_SETTINGS.autoDeleteJpgEnabled,
+    autoDeleteJpgMaxCount: clampInt(
+      raw.autoDeleteJpgMaxCount,
+      0,
+      10000,
+      DEFAULT_SERVER_SETTINGS.autoDeleteJpgMaxCount
+    ),
+    autoDeleteJpgMaxAgeHours: clampInt(
+      raw.autoDeleteJpgMaxAgeHours,
+      0,
+      8760,
+      DEFAULT_SERVER_SETTINGS.autoDeleteJpgMaxAgeHours
+    ),
+  }
 }
 
 export async function getServerSettings(base = process.cwd()): Promise<ServerSettings> {
@@ -21,14 +57,9 @@ export async function getServerSettings(base = process.cwd()): Promise<ServerSet
   try {
     const raw = await readFile(target, "utf8")
     const parsed = JSON.parse(raw) as Partial<ServerSettings>
-    return {
-      copyUploadedImageToClipboard:
-        typeof parsed.copyUploadedImageToClipboard === "boolean"
-          ? parsed.copyUploadedImageToClipboard
-          : DEFAULT_SETTINGS.copyUploadedImageToClipboard,
-    }
+    return normalizeServerSettings(parsed)
   } catch {
-    return { ...DEFAULT_SETTINGS }
+    return { ...DEFAULT_SERVER_SETTINGS }
   }
 }
 
@@ -37,12 +68,24 @@ export async function updateServerSettings(
   base = process.cwd()
 ): Promise<ServerSettings> {
   const current = await getServerSettings(base)
-  const next: ServerSettings = {
-    ...current,
-    ...(typeof patch.copyUploadedImageToClipboard === "boolean"
-      ? { copyUploadedImageToClipboard: patch.copyUploadedImageToClipboard }
-      : {}),
-  }
+  const next = normalizeServerSettings({
+    copyUploadedImageToClipboard:
+      typeof patch.copyUploadedImageToClipboard === "boolean"
+        ? patch.copyUploadedImageToClipboard
+        : current.copyUploadedImageToClipboard,
+    autoDeleteJpgEnabled:
+      typeof patch.autoDeleteJpgEnabled === "boolean"
+        ? patch.autoDeleteJpgEnabled
+        : current.autoDeleteJpgEnabled,
+    autoDeleteJpgMaxCount:
+      typeof patch.autoDeleteJpgMaxCount === "number"
+        ? patch.autoDeleteJpgMaxCount
+        : current.autoDeleteJpgMaxCount,
+    autoDeleteJpgMaxAgeHours:
+      typeof patch.autoDeleteJpgMaxAgeHours === "number"
+        ? patch.autoDeleteJpgMaxAgeHours
+        : current.autoDeleteJpgMaxAgeHours,
+  })
   const dir = path.join(base, "uploads")
   await mkdir(dir, { recursive: true })
   await writeFile(path.join(dir, SETTINGS_FILE), JSON.stringify(next, null, 2))

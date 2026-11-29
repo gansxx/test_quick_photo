@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import crypto from "node:crypto"
+import { cleanupJpgFiles } from "./files.ts"
 import { copyImageFileToSystemClipboard, getServerSettings } from "./settings.ts"
 
 export async function savePhotoBuffer(
@@ -30,6 +31,10 @@ export async function savePhotoBuffer(
     clipboardError = clipResult.error
   }
 
+  const cleanup = settings.autoDeleteJpgEnabled
+    ? await cleanupJpgFiles({ baseDirectory }).catch(() => null)
+    : null
+
   return {
     status: 201,
     body: {
@@ -39,6 +44,9 @@ export async function savePhotoBuffer(
       copyUploadedImageToClipboard: settings.copyUploadedImageToClipboard,
       copiedToClipboard,
       ...(clipboardError ? { clipboardError } : {}),
+      ...(cleanup && cleanup.deletedCount > 0
+        ? { autoDeletedJpgCount: cleanup.deletedCount }
+        : {}),
     },
   }
 }

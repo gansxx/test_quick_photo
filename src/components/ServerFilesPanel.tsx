@@ -16,6 +16,9 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
   const [devices, setDevices] = useState<RemoteDevice[]>([])
   const [serverSettings, setServerSettings] = useState<ServerSettings>({
     copyUploadedImageToClipboard: true,
+    autoDeleteJpgEnabled: false,
+    autoDeleteJpgMaxCount: 50,
+    autoDeleteJpgMaxAgeHours: 24,
   })
   const [loading, setLoading] = useState(false)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
@@ -62,7 +65,7 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
 
   const handleToggleCopyImage = async (checked: boolean) => {
     if (!config) return
-    setServerSettings({ copyUploadedImageToClipboard: checked })
+    setServerSettings((prev) => ({ ...prev, copyUploadedImageToClipboard: checked }))
     setSettingsStatus("正在保存设置…")
     try {
       const res = await fetch(buildApiUrl(config, "/api/settings"), {
@@ -171,6 +174,13 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
           </label>
           <p className="mt-2 text-xs text-slate-500">
             开启后，当手机或网页通过 <code className="rounded bg-slate-100 px-1 py-0.5">POST /api/upload</code> 上传图片时，服务端会自动写入系统剪贴板。
+          </p>
+          <p className="mt-2 text-xs text-slate-600">
+            JPG 自动清理：
+            {serverSettings.autoDeleteJpgEnabled
+              ? `已开启（最多保留 ${serverSettings.autoDeleteJpgMaxCount === 0 ? "不限" : `${serverSettings.autoDeleteJpgMaxCount} 张`}，最长保留 ${serverSettings.autoDeleteJpgMaxAgeHours === 0 ? "不限" : `${serverSettings.autoDeleteJpgMaxAgeHours} 小时`}）`
+              : "未开启"}
+            ，可在「设置」面板调整。
           </p>
           {settingsStatus && (
             <p className="mt-2.5 text-xs text-blue-700">{settingsStatus}</p>

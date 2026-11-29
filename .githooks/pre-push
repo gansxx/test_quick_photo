@@ -1,0 +1,23 @@
+#!/bin/sh
+# Post-push background monitor for GitHub Actions.
+# Reads pushed refs from stdin (<local_ref> <local_sha> <remote_ref> <remote_sha>)
+# and starts a detached watcher that logs cloud workflow status to .git/action-watch.log.
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ -n "$local_sha" ] && [ "$local_sha" != "0000000000000000000000000000000000000000" ]; then
+    node -e '
+      const { spawn } = require("node:child_process");
+      const sha = process.argv[1];
+      const child = spawn(
+        process.execPath,
+        ["scripts/watch-github-action.mjs", "--sha", sha, "--delay", "10", "--log", ".git/action-watch.log"],
+        { detached: true, stdio: "ignore", windowsHide: true }
+      );
+      child.unref();
+      console.log("[pre-push hook] Started cloud GitHub Actions watcher for " + sha.slice(0, 8) + " (log: .git/action-watch.log)");
+    ' "$local_sha" || true
+    break
+  fi
+done
+
+exit 0

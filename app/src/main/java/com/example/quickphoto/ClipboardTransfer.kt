@@ -4,11 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 fun getSystemClipboardText(context: Context): String? = try {
   val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -28,7 +26,12 @@ fun setSystemClipboardText(context: Context, text: String, label: String = "Quic
   false
 }
 
-fun sendClipboardToServer(config: ServerConfig, text: String, deviceName: String): Result<String> = runCatching {
+fun sendClipboardToServer(
+  config: ServerConfig,
+  text: String,
+  deviceName: String,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS
+): Result<String> = runCatching {
   val cleanText = text.trim()
   if (cleanText.isEmpty()) error("剪贴板内容为空")
 
@@ -38,7 +41,7 @@ fun sendClipboardToServer(config: ServerConfig, text: String, deviceName: String
   }.toString()
 
   val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
-  val client = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).build()
+  val client = createHttpClient(timeoutSeconds)
   val request = Request.Builder().url(config.clipboardUrl()).post(body).build()
 
   client.newCall(request).execute().use { response ->
@@ -51,8 +54,11 @@ fun sendClipboardToServer(config: ServerConfig, text: String, deviceName: String
   }
 }
 
-fun fetchClipboardFromServer(config: ServerConfig): Result<String> = runCatching {
-  val client = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).build()
+fun fetchClipboardFromServer(
+  config: ServerConfig,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS
+): Result<String> = runCatching {
+  val client = createHttpClient(timeoutSeconds)
   val request = Request.Builder().url(config.clipboardUrl()).get().build()
 
   client.newCall(request).execute().use { response ->
