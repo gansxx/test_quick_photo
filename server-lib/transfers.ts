@@ -1,6 +1,7 @@
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import crypto from "node:crypto"
+import { getDataDir } from "./settings.ts"
 
 export type RemoteDevice = { id: string; name: string; lastSeen: string }
 export type Delivery = {
@@ -18,15 +19,22 @@ type TransferState = { devices: RemoteDevice[]; deliveries: Delivery[] }
 const STATE_FILE = ".quick-photo-transfers.json"
 const ACTIVE_FOR_MS = 90_000
 
-async function readState(base = process.cwd()): Promise<TransferState> {
-  const target = path.join(base, "uploads", STATE_FILE)
-  return JSON.parse(
-    await readFile(target, "utf8").catch(() => '{"devices":[],"deliveries":[]}')
-  ) as TransferState
+async function readState(base?: string): Promise<TransferState> {
+  const target = path.join(getDataDir(base), "uploads", STATE_FILE)
+  try {
+    const raw = await readFile(target, "utf8")
+    const parsed = JSON.parse(raw) as Partial<TransferState>
+    return {
+      devices: Array.isArray(parsed.devices) ? parsed.devices : [],
+      deliveries: Array.isArray(parsed.deliveries) ? parsed.deliveries : [],
+    }
+  } catch {
+    return { devices: [], deliveries: [] }
+  }
 }
 
-async function writeState(state: TransferState, base = process.cwd()) {
-  const dir = path.join(base, "uploads")
+async function writeState(state: TransferState, base?: string) {
+  const dir = path.join(getDataDir(base), "uploads")
   await mkdir(dir, { recursive: true })
   await writeFile(path.join(dir, STATE_FILE), JSON.stringify(state))
 }
@@ -37,7 +45,7 @@ function prune(state: TransferState) {
   return state
 }
 
-export async function heartbeatDevice(id: string, name: string, base = process.cwd()) {
+export async function heartbeatDevice(id: string, name: string, base?: string) {
   if (!/^[a-f0-9-]{16,64}$/i.test(id)) throw new Error("Invalid device id")
   const state = prune(await readState(base))
   const device = {
@@ -50,7 +58,7 @@ export async function heartbeatDevice(id: string, name: string, base = process.c
   return device
 }
 
-export async function listDevices(base = process.cwd()) {
+export async function listDevices(base?: string) {
   const state = prune(await readState(base))
   await writeState(state, base)
   return state.devices.sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
@@ -63,7 +71,7 @@ export async function createDeliveryFromBuffer(
     mimeType: string
     deviceId: string
   },
-  base = process.cwd()
+  base?: string
 ) {
   if (!params.buffer || params.buffer.length === 0) {
     return { status: 400, body: { error: "请选择要发送的文件" } }
@@ -79,7 +87,7 @@ export async function createDeliveryFromBuffer(
     params.originalName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || "file.bin"
   const token = crypto.randomUUID()
   const filename = `delivery_${token}_${original}`
-  const dir = path.join(base, "uploads")
+  const dir = path.join(getDataDir(base), "uploads")
   await mkdir(dir, { recursive: true })
   await writeFile(path.join(dir, filename), params.buffer)
   const delivery: Delivery = {
@@ -96,11 +104,11 @@ export async function createDeliveryFromBuffer(
   return { status: 201, body: { ok: true, delivery } }
 }
 
-export async function inbox(deviceId: string, base = process.cwd()) {
+export async function inbox(deviceId: string, base?: string) {
   return (await readState(base)).deliveries.filter((delivery) => delivery.deviceId === deviceId)
 }
 
-export async function waitForInboxUpdate(deviceId: string, base = process.cwd()) {
+export async function waitForInboxUpdate(deviceId: string, base?: string) {
   const deadline = Date.now() + 25_000
   do {
     if ((await inbox(deviceId, base)).length > 0) return true
@@ -109,11 +117,11 @@ export async function waitForInboxUpdate(deviceId: string, base = process.cwd())
   return false
 }
 
-export async function getDelivery(deviceId: string, token: string, base = process.cwd()) {
+export async function getDelivery(deviceId: string, token: string, base?: string) {
   return (await inbox(deviceId, base)).find((delivery) => delivery.token === token)
 }
 
-export async function acknowledgeDelivery(deviceId: string, token: string, base = process.cwd()) {
+export async function acknowledgeDelivery(deviceId: string, token: string, base?: string) {
   const state = await readState(base)
   const target = state.deliveries.find(
     (delivery) => delivery.deviceId === deviceId && delivery.token === token
@@ -124,7 +132,7 @@ export async function acknowledgeDelivery(deviceId: string, token: string, base 
   )
   await writeState(state, base)
   if (target) {
-    await unlink(path.join(base, "uploads", target.filename)).catch(() => undefined)
+    await unlink(path.join(getDataDir(base), "uploads", target.filename)).catch(() => undefined)
   }
   return count !== state.deliveries.length
 }

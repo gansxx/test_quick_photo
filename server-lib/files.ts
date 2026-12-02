@@ -1,6 +1,6 @@
 import { readdir, stat, unlink } from "node:fs/promises"
 import path from "node:path"
-import { getServerSettings } from "./settings.ts"
+import { getDataDir, getServerSettings } from "./settings.ts"
 
 const safeFilename = /^[^/\\]+$/
 
@@ -51,8 +51,8 @@ export function contentTypeFor(name: string) {
   )
 }
 
-export async function listUploadedFiles(baseDirectory = process.cwd()): Promise<UploadedFile[]> {
-  const dir = path.join(baseDirectory, "uploads")
+export async function listUploadedFiles(baseDirectory?: string): Promise<UploadedFile[]> {
+  const dir = path.join(getDataDir(baseDirectory), "uploads")
   const names = (await readdir(dir).catch(() => [] as string[])).filter(isSafeFilename)
   const files = await Promise.all(
     names.map(async (name) => {
@@ -72,7 +72,7 @@ export async function cleanupJpgFiles(options?: {
   baseDirectory?: string
   force?: boolean
 }): Promise<JpgCleanupResult> {
-  const baseDirectory = options?.baseDirectory ?? process.cwd()
+  const baseDirectory = getDataDir(options?.baseDirectory)
   const settings = await getServerSettings(baseDirectory)
   const dir = path.join(baseDirectory, "uploads")
   const jpgNames = (await readdir(dir).catch(() => [] as string[])).filter(isJpgFilename)

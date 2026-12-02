@@ -2,27 +2,28 @@ import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import crypto from "node:crypto"
 import { cleanupJpgFiles } from "./files.ts"
-import { copyImageFileToSystemClipboard, getServerSettings } from "./settings.ts"
+import { copyImageFileToSystemClipboard, getDataDir, getServerSettings } from "./settings.ts"
 
 export async function savePhotoBuffer(
   params: {
     buffer: Buffer
     mimeType: string
   },
-  baseDirectory = process.cwd(),
+  baseDirectory?: string,
   copyImageFn = copyImageFileToSystemClipboard
 ) {
   if (!params.buffer || params.buffer.length === 0 || !params.mimeType.startsWith("image/")) {
     return { status: 400, body: { error: "请以 photo 字段提交图片" } }
   }
+  const resolvedBase = getDataDir(baseDirectory)
   const ext = params.mimeType === "image/png" ? "png" : params.mimeType === "image/webp" ? "webp" : "jpg"
   const filename = `quick_photo_${new Date().toISOString().replace(/[:.]/g, "-")}_${crypto.randomUUID().slice(0, 8)}.${ext}`
-  const uploadDir = path.join(baseDirectory, "uploads")
+  const uploadDir = path.join(resolvedBase, "uploads")
   await mkdir(uploadDir, { recursive: true })
   const filePath = path.join(uploadDir, filename)
   await writeFile(filePath, params.buffer)
 
-  const settings = await getServerSettings(baseDirectory)
+  const settings = await getServerSettings(resolvedBase)
   let copiedToClipboard = false
   let clipboardError: string | undefined
   if (settings.copyUploadedImageToClipboard) {
@@ -32,7 +33,7 @@ export async function savePhotoBuffer(
   }
 
   const cleanup = settings.autoDeleteJpgEnabled
-    ? await cleanupJpgFiles({ baseDirectory }).catch(() => null)
+    ? await cleanupJpgFiles({ baseDirectory: resolvedBase }).catch(() => null)
     : null
 
   return {
@@ -57,7 +58,7 @@ export async function saveFileBuffer(
     originalName: string
     mimeType: string
   },
-  baseDirectory = process.cwd()
+  baseDirectory?: string
 ) {
   if (!params.buffer || params.buffer.length === 0) {
     return { status: 400, body: { error: "请以 file 字段提交文件" } }
@@ -65,7 +66,7 @@ export async function saveFileBuffer(
   const original =
     params.originalName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || "upload.bin"
   const filename = `file_${new Date().toISOString().replace(/[:.]/g, "-")}_${crypto.randomUUID().slice(0, 8)}_${original}`
-  const uploadDir = path.join(baseDirectory, "uploads")
+  const uploadDir = path.join(getDataDir(baseDirectory), "uploads")
   await mkdir(uploadDir, { recursive: true })
   await writeFile(path.join(uploadDir, filename), params.buffer)
   return {

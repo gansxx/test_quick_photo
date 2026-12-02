@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import crypto from "node:crypto"
+import { getDataDir } from "./settings.ts"
 
 export type ClipboardItem = {
   id: string
@@ -18,25 +19,32 @@ type ClipboardState = {
 const STATE_FILE = ".quick-photo-clipboard.json"
 const MAX_HISTORY = 30
 
-async function readState(base = process.cwd()): Promise<ClipboardState> {
-  const target = path.join(base, "uploads", STATE_FILE)
-  return JSON.parse(
-    await readFile(target, "utf8").catch(() => '{"latest":null,"history":[]}')
-  ) as ClipboardState
+async function readState(base?: string): Promise<ClipboardState> {
+  const target = path.join(getDataDir(base), "uploads", STATE_FILE)
+  try {
+    const raw = await readFile(target, "utf8")
+    const parsed = JSON.parse(raw) as Partial<ClipboardState>
+    return {
+      latest: parsed.latest ?? null,
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+    }
+  } catch {
+    return { latest: null, history: [] }
+  }
 }
 
-async function writeState(state: ClipboardState, base = process.cwd()) {
-  const dir = path.join(base, "uploads")
+async function writeState(state: ClipboardState, base?: string) {
+  const dir = path.join(getDataDir(base), "uploads")
   await mkdir(dir, { recursive: true })
   await writeFile(path.join(dir, STATE_FILE), JSON.stringify(state))
 }
 
-export async function getLatestClipboard(base = process.cwd()): Promise<ClipboardItem | null> {
+export async function getLatestClipboard(base?: string): Promise<ClipboardItem | null> {
   const state = await readState(base)
   return state.latest
 }
 
-export async function listClipboardHistory(base = process.cwd()): Promise<ClipboardItem[]> {
+export async function listClipboardHistory(base?: string): Promise<ClipboardItem[]> {
   const state = await readState(base)
   return state.history || []
 }
@@ -45,7 +53,7 @@ export async function setClipboard(
   text: string,
   source = "Web",
   deviceId?: string,
-  base = process.cwd()
+  base?: string
 ): Promise<ClipboardItem> {
   const cleanText = text.trim()
   if (!cleanText) {

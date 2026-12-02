@@ -52,8 +52,12 @@ function normalizeServerSettings(raw: Partial<ServerSettings>): ServerSettings {
   }
 }
 
-export async function getServerSettings(base = process.cwd()): Promise<ServerSettings> {
-  const target = path.join(base, "uploads", SETTINGS_FILE)
+export function getDataDir(base?: string): string {
+  return base ?? process.env.QUICK_PHOTO_DATA_DIR ?? process.cwd()
+}
+
+export async function getServerSettings(base?: string): Promise<ServerSettings> {
+  const target = path.join(getDataDir(base), "uploads", SETTINGS_FILE)
   try {
     const raw = await readFile(target, "utf8")
     const parsed = JSON.parse(raw) as Partial<ServerSettings>
@@ -65,9 +69,10 @@ export async function getServerSettings(base = process.cwd()): Promise<ServerSet
 
 export async function updateServerSettings(
   patch: Partial<ServerSettings>,
-  base = process.cwd()
+  base?: string
 ): Promise<ServerSettings> {
-  const current = await getServerSettings(base)
+  const resolvedBase = getDataDir(base)
+  const current = await getServerSettings(resolvedBase)
   const next = normalizeServerSettings({
     copyUploadedImageToClipboard:
       typeof patch.copyUploadedImageToClipboard === "boolean"
@@ -86,7 +91,7 @@ export async function updateServerSettings(
         ? patch.autoDeleteJpgMaxAgeHours
         : current.autoDeleteJpgMaxAgeHours,
   })
-  const dir = path.join(base, "uploads")
+  const dir = path.join(resolvedBase, "uploads")
   await mkdir(dir, { recursive: true })
   await writeFile(path.join(dir, SETTINGS_FILE), JSON.stringify(next, null, 2))
   return next

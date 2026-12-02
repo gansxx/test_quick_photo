@@ -27,6 +27,17 @@ import {
 } from "../lib/appUpdate"
 import { DebugLogger } from "../lib/debugLogger"
 
+async function readJsonSafely<T>(res: Response): Promise<{ data: T | null; rawText: string }> {
+  const rawText = await res.text().catch(() => "")
+  const trimmed = rawText.trim()
+  if (!trimmed) return { data: null, rawText }
+  try {
+    return { data: JSON.parse(trimmed) as T, rawText }
+  } catch {
+    return { data: null, rawText }
+  }
+}
+
 interface SettingsPanelProps {
   host: string
   port: string
@@ -90,9 +101,14 @@ export function SettingsPanel({
     try {
       const res = await fetch(buildApiUrl(config, "/api/settings"))
       if (!res.ok) return
-      const data = (await res.json()) as { ok?: boolean; settings?: ServerSettings }
-      if (data.ok && data.settings) {
-        setAutoDeleteJpgEnabled(Boolean(data.settings.autoDeleteJpgEnabled))
+      const { data } = await readJsonSafely<{ ok?: boolean; settings?: Partial<ServerSettings> }>(res)
+      if (data?.ok && data.settings) {
+        if (typeof data.settings.autoDeleteJpgEnabled !== "boolean") {
+          setServerSettingsLoaded(false)
+          setServerCleanupStatus("当前运行的服务端版本较旧，尚未支持 JPG 自动删除配置，请重启服务端进程。")
+          return
+        }
+        setAutoDeleteJpgEnabled(data.settings.autoDeleteJpgEnabled)
         setAutoDeleteJpgMaxCount(data.settings.autoDeleteJpgMaxCount ?? 50)
         setAutoDeleteJpgMaxAgeHours(data.settings.autoDeleteJpgMaxAgeHours ?? 24)
         setServerSettingsLoaded(true)
@@ -167,16 +183,23 @@ export function SettingsPanel({
           autoDeleteJpgMaxAgeHours: Math.max(0, Math.min(8760, autoDeleteJpgMaxAgeHours)),
         }),
       })
-      const result = (await res.json()) as {
+      const { data: result, rawText } = await readJsonSafely<{
         ok?: boolean
-        settings?: ServerSettings
+        settings?: Partial<ServerSettings>
         cleanup?: { deletedCount: number; kept: number }
         error?: string
-      }
-      if (res.ok && result.ok && result.settings) {
+      }>(res)
+      if (res.ok && result?.ok && result.settings) {
+        if (typeof result.settings.autoDeleteJpgEnabled !== "boolean") {
+          setServerSettingsLoaded(false)
+          if (!silent) {
+            setServerCleanupStatus("服务端未返回 JPG 自动删除配置（可能为旧版本进程），请重启服务端后重试")
+          }
+          return false
+        }
         setAutoDeleteJpgEnabled(result.settings.autoDeleteJpgEnabled)
-        setAutoDeleteJpgMaxCount(result.settings.autoDeleteJpgMaxCount)
-        setAutoDeleteJpgMaxAgeHours(result.settings.autoDeleteJpgMaxAgeHours)
+        setAutoDeleteJpgMaxCount(result.settings.autoDeleteJpgMaxCount ?? autoDeleteJpgMaxCount)
+        setAutoDeleteJpgMaxAgeHours(result.settings.autoDeleteJpgMaxAgeHours ?? autoDeleteJpgMaxAgeHours)
         setServerSettingsLoaded(true)
         const cleanupNote = result.cleanup
           ? `；已清理 ${result.cleanup.deletedCount} 个 JPG，当前保留 ${result.cleanup.kept} 个`
@@ -185,7 +208,10 @@ export function SettingsPanel({
         DebugLogger.log(`Saved server JPG auto-delete settings${cleanupNote}`)
         return true
       }
-      if (!silent) setServerCleanupStatus(`保存失败：${result.error || `HTTP ${res.status}`}`)
+      if (!silent) {
+        const detail = result?.error || (rawText.trim() ? rawText.trim().slice(0, 120) : `HTTP ${res.status}`)
+        setServerCleanupStatus(`保存失败：${detail}`)
+      }
       return false
     } catch (err: unknown) {
       if (!silent) {
@@ -208,20 +234,28 @@ export function SettingsPanel({
     try {
       const saved = await saveServerCleanupSettings(true)
       if (!saved) {
-        setServerCleanupStatus("保存规则失败，请检查服务器连接")
+        setServerCleanupStatus("保存规则失败（或当前服务端为旧版本进程），请检查并重启服务端后重试")
         return
       }
       const res = await fetch(buildApiUrl(config, "/api/files/cleanup-jpg"), {
         method: "POST",
       })
-      const data = (await res.json()) as {
+      const { data, rawText } = await readJsonSafely<{
         ok?: boolean
         deletedCount?: number
         kept?: number
         skipped?: boolean
         error?: string
+      }>(res)
+      if (res.status === 404) {
+        setServerCleanupStatus(
+          data?.error
+            ? `清理失败：${data.error}`
+            : "清理失败：服务端未提供 /api/files/cleanup-jpg 接口（HTTP 404），请重启服务端进程后重试"
+        )
+        return
       }
-      if (res.ok && data.ok) {
+      if (res.ok && data?.ok) {
         if (data.skipped) {
           setServerCleanupStatus(`未执行删除（数量与时长上限均为 0），当前共有 ${data.kept ?? 0} 个 JPG`)
         } else {
@@ -231,7 +265,8 @@ export function SettingsPanel({
         }
         DebugLogger.log(`Manual JPG cleanup finished: deleted=${data.deletedCount ?? 0}, kept=${data.kept ?? 0}`)
       } else {
-        setServerCleanupStatus(`清理失败：${data.error || `HTTP ${res.status}`}`)
+        const detail = data?.error || (rawText.trim() ? rawText.trim().slice(0, 120) : `HTTP ${res.status}`)
+        setServerCleanupStatus(`清理失败：${detail}`)
       }
     } catch (err: unknown) {
       setServerCleanupStatus(`清理请求失败：${err instanceof Error ? err.message : "网络错误"}`)
