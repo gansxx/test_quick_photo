@@ -5,7 +5,7 @@ export interface ServerConfig {
 
 export function getDefaultServerHostPort(): { host: string; port: string } {
   if (typeof window === "undefined") {
-    return { host: "localhost", port: "3000" }
+    return { host: "localhost", port: "5008" }
   }
   const hostname = window.location.hostname || "localhost"
   const port =

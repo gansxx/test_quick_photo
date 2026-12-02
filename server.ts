@@ -16,13 +16,40 @@ import {
   listDevices,
   waitForInboxUpdate,
 } from "./server-lib/transfers.ts"
-import { getServerSettings, type ServerSettings, updateServerSettings } from "./server-lib/settings.ts"
+import { getDataDir, getServerSettings, type ServerSettings, updateServerSettings } from "./server-lib/settings.ts"
 
+const DEFAULT_PORT = 5008
 const PORT = Number(
-  process.env.QUICK_PHOTO_PORT ?? process.env.DEFAULT_APP_PORT ?? 3000
+  process.env.QUICK_PHOTO_PORT ?? process.env.DEFAULT_APP_PORT ?? DEFAULT_PORT
 )
 const DISCOVERY_PORT = 45879
 const DISCOVERY_REQUEST = "DISCOVER_QUICK_PHOTO"
+
+function debugLog(scope: string, message: string, detail?: unknown) {
+  const ts = new Date().toISOString()
+  if (detail !== undefined) {
+    console.log(`[${ts}] [${scope}] ${message}`, detail)
+  } else {
+    console.log(`[${ts}] [${scope}] ${message}`)
+  }
+}
+
+function debugError(scope: string, message: string, err?: unknown) {
+  const ts = new Date().toISOString()
+  if (err !== undefined) {
+    console.error(`[${ts}] [${scope}] ERROR: ${message}`, err)
+  } else {
+    console.error(`[${ts}] [${scope}] ERROR: ${message}`)
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  debugError("process", "Uncaught exception", err)
+})
+
+process.on("unhandledRejection", (reason) => {
+  debugError("process", "Unhandled promise rejection", reason)
+})
 
 const app = express()
 const upload = multer({
@@ -32,10 +59,27 @@ const upload = multer({
 
 app.use(express.json({ limit: "10mb" }))
 
-app.use((_, res, next) => {
+app.use((req, res, next) => {
+  const start = Date.now()
   res.setHeader("Access-Control-Allow-Origin", "*")
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
   res.setHeader("Access-Control-Allow-Headers", "Content-Type")
+
+  const shouldLog =
+    req.originalUrl.startsWith("/api") ||
+    (!req.originalUrl.startsWith("/@") &&
+      !req.originalUrl.startsWith("/node_modules/") &&
+      !req.originalUrl.startsWith("/src/"))
+
+  if (shouldLog) {
+    res.on("finish", () => {
+      const durationMs = Date.now() - start
+      debugLog(
+        "http",
+        `${req.method} ${req.originalUrl} -> ${res.statusCode} (${durationMs}ms) from ${req.ip}`
+      )
+    })
+  }
   next()
 })
 
@@ -52,16 +96,7 @@ app.get("/api/health", (_, res) => {
 })
 
 app.get("/api/discover", (req, res) => {
-  const interfaces = os.networkInterfaces()
-  const addresses: string[] = []
-  for (const entries of Object.values(interfaces)) {
-    if (!entries) continue
-    for (const entry of entries) {
-      if (entry.family === "IPv4" && !entry.internal) {
-        addresses.push(entry.address)
-      }
-    }
-  }
+  const addresses = getLanIPv4Addresses()
   const reqHost = req.hostname || "localhost"
   res.json({
     ok: true,
@@ -110,7 +145,7 @@ app.get("/api/files/:name", async (req, res) => {
     return
   }
   try {
-    const bytes = await readFile(path.join(process.cwd(), "uploads", name))
+    const bytes = await readFile(path.join(getDataDir(), "uploads", name))
     res.setHeader("Content-Type", contentTypeFor(name))
     res.setHeader("Cache-Control", "private, max-age=3600")
     res.send(bytes)
@@ -172,7 +207,8 @@ app.post("/api/devices", async (req, res) => {
     const body = (req.body ?? {}) as { id?: string; name?: string }
     const device = await heartbeatDevice(body.id ?? "", body.name ?? "")
     res.json({ device })
-  } catch {
+  } catch (err) {
+    debugError("api/devices", "Device heartbeat failed", err)
     res.status(400).json({ error: "设备登记失败" })
   }
 })
@@ -194,7 +230,7 @@ app.get("/api/devices/:id/inbox/:token", async (req, res) => {
     return
   }
   try {
-    const bytes = await readFile(path.join(process.cwd(), "uploads", delivery.filename))
+    const bytes = await readFile(path.join(getDataDir(), "uploads", delivery.filename))
     res.setHeader("Content-Type", delivery.contentType)
     res.setHeader("Content-Disposition", `attachment; filename="${delivery.filename}"`)
     res.send(bytes)
@@ -263,55 +299,142 @@ app.post("/api/files/cleanup-jpg", async (_, res) => {
   }
 })
 
+app.all("/api/{*path}", (_, res) => {
+  res.status(404).json({ ok: false, error: "API 路由不存在" })
+})
+
+function getLanIPv4Addresses(): string[] {
+  const interfaces = os.networkInterfaces()
+  const addresses: string[] = []
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue
+    for (const entry of entries) {
+      if (entry.family === "IPv4" && !entry.internal) {
+        addresses.push(entry.address)
+      }
+    }
+  }
+  return addresses
+}
+
 function startUdpDiscovery() {
   try {
     const socket = dgram.createSocket("udp4")
-    socket.on("error", () => {
+    socket.on("error", (err) => {
+      debugError("udp", `Discovery socket error on UDP:${DISCOVERY_PORT}`, err)
       socket.close()
     })
     socket.on("message", (message, remote) => {
-      if (message.toString() !== DISCOVERY_REQUEST) return
+      const text = message.toString()
+      if (text !== DISCOVERY_REQUEST) return
+      debugLog("udp", `Discovery request from ${remote.address}:${remote.port}`)
       const payload = JSON.stringify({ service: "quick-photo", port: PORT })
-      socket.send(Buffer.from(payload), remote.port, remote.address)
+      socket.send(Buffer.from(payload), remote.port, remote.address, (err) => {
+        if (err) {
+          debugError("udp", `Failed to reply to ${remote.address}:${remote.port}`, err)
+        }
+      })
     })
     socket.bind(DISCOVERY_PORT, () => {
       try {
         socket.setBroadcast(true)
-      } catch {
-        // Ignore broadcast flag errors
+      } catch (err) {
+        debugError("udp", "Failed to enable broadcast flag", err)
       }
+      debugLog("udp", `Discovery socket listening on UDP 0.0.0.0:${DISCOVERY_PORT}`)
     })
-  } catch {
-    // Ignore UDP bind errors in restricted environments
+  } catch (err) {
+    debugError("udp", "Failed to initialize UDP discovery", err)
   }
 }
 
 async function startServer() {
   const isProd =
     process.env.NODE_ENV === "production" || process.argv.includes("--prod")
+  const portSource = process.env.QUICK_PHOTO_PORT
+    ? "QUICK_PHOTO_PORT"
+    : process.env.DEFAULT_APP_PORT
+      ? "DEFAULT_APP_PORT"
+      : `default(${DEFAULT_PORT})`
+
+  debugLog("startup", "Initializing Quick Photo server", {
+    port: PORT,
+    portSource,
+    mode: isProd ? "production" : "development",
+    dataDir: getDataDir(),
+    cwd: process.cwd(),
+    nodeVersion: process.version,
+  })
+
+  if (!Number.isInteger(PORT) || PORT <= 0 || PORT > 65535) {
+    debugError("startup", `Invalid PORT value: ${PORT} (from ${portSource})`)
+    process.exit(1)
+  }
+
+  let viteServer: { close: () => Promise<void> } | null = null
+
   if (!isProd) {
+    debugLog("vite", "Creating Vite dev middleware server...")
     const { createServer: createViteServer } = await import("vite")
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     })
+    viteServer = vite
     app.use(vite.middlewares)
+    debugLog("vite", "Vite middleware ready")
   } else {
     const distDir = path.join(process.cwd(), "dist")
+    debugLog("static", `Serving production build from ${distDir}`)
     app.use(express.static(distDir))
     app.get("/{*path}", (_, res) => {
       res.sendFile(path.join(distDir, "index.html"))
     })
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Quick Photo server listening on http://0.0.0.0:${PORT}`)
+  const server = app.listen(PORT, "0.0.0.0", (err?: Error) => {
+    if (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      debugError(
+        "http",
+        `Failed to bind HTTP server on 0.0.0.0:${PORT} (code=${code ?? "UNKNOWN"})`,
+        err
+      )
+      if (code === "EACCES") {
+        debugError(
+          "http",
+          `Port ${PORT} is denied by OS (on Windows, check 'netsh interface ipv4 show excludedportrange protocol=tcp' — Hyper-V/WSL2 often reserves 3000). Try setting QUICK_PHOTO_PORT=3800.`
+        )
+      } else if (code === "EADDRINUSE") {
+        debugError("http", `Port ${PORT} is already in use by another process.`)
+      }
+      void viteServer?.close().finally(() => process.exit(1))
+      if (!viteServer) process.exit(1)
+      return
+    }
+
+    const addr = server.address()
+    const lanAddresses = getLanIPv4Addresses()
+    debugLog("http", `Quick Photo server listening on http://0.0.0.0:${PORT}`, {
+      address: addr,
+      localUrl: `http://localhost:${PORT}`,
+      lanUrls: lanAddresses.map((ip) => `http://${ip}:${PORT}`),
+    })
+
     startUdpDiscovery()
-    void cleanupJpgFiles().catch(() => undefined)
+    void cleanupJpgFiles().catch((cleanupErr) => {
+      debugError("cleanup", "Initial JPG cleanup failed", cleanupErr)
+    })
     const timer = setInterval(() => {
-      void cleanupJpgFiles().catch(() => undefined)
+      void cleanupJpgFiles().catch((cleanupErr) => {
+        debugError("cleanup", "Scheduled JPG cleanup failed", cleanupErr)
+      })
     }, 10 * 60 * 1000)
     timer.unref()
+  })
+
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    debugError("http", `HTTP server runtime error on port ${PORT}`, err)
   })
 }
 
