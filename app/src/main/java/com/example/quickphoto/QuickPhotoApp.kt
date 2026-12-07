@@ -18,11 +18,13 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,7 +39,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -50,12 +55,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeUnit
@@ -103,7 +108,7 @@ fun QuickPhotoApp(
   val activity = context as? Activity
   val prefs = remember { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
   var host by remember { mutableStateOf(prefs.getString(HOST, "10.0.2.2") ?: "10.0.2.2") }
-  var port by remember { mutableStateOf(prefs.getString(PORT, "3000") ?: "3000") }
+  var port by remember { mutableStateOf(prefs.getString(PORT, "5008") ?: "5008") }
   var networkTimeoutSeconds by remember { mutableIntStateOf(clampNetworkTimeoutSeconds(prefs.getInt(NETWORK_TIMEOUT_SECONDS, DEFAULT_NETWORK_TIMEOUT_SECONDS))) }
   var settingsOpen by remember { mutableStateOf(false) }
   var receiverOpen by remember { mutableStateOf(false) }
@@ -125,6 +130,9 @@ fun QuickPhotoApp(
   var photoUri by remember { mutableStateOf<Uri?>(null) }
   var photoKind by remember { mutableStateOf("普通照片") }
   var status by remember { mutableStateOf("准备就绪") }
+  var transferUploading by remember { mutableStateOf(false) }
+  var transferLoaded by remember { mutableLongStateOf(0L) }
+  var transferTotal by remember { mutableLongStateOf(0L) }
   var debugOpen by remember { mutableStateOf(false) }
   val debugLogs by DebugLogger.logs.collectAsState()
   val scope = rememberCoroutineScope()
@@ -161,9 +169,29 @@ fun QuickPhotoApp(
   val fileUploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
     uri?.let {
       val config = parseServerConfig(host, port)
-      if (config == null) status = "服务器地址或端口无效" else {
-        status = "正在上传文件…"
-        scope.launch { status = withContext(Dispatchers.IO) { uploadGenericFile(context, it, "http://${config.host}:${config.port}/api/upload-file", networkTimeoutSeconds) } }
+      if (config == null) {
+        status = "服务器地址或端口无效"
+      } else if (!transferUploading) {
+        transferUploading = true
+        transferLoaded = 0L
+        transferTotal = 0L
+        status = "正在准备上传文件…"
+        scope.launch {
+          val result = withContext(Dispatchers.IO) {
+            uploadGenericFile(context, it, config.uploadFileUrl(), networkTimeoutSeconds) { loaded, total ->
+              scope.launch(Dispatchers.Main) {
+                transferLoaded = loaded
+                transferTotal = total
+                if (total > 0L) {
+                  val pct = ((loaded * 100L) / total).toInt().coerceIn(0, 100)
+                  status = "正在上传文件（$pct% · ${formatFileBytes(loaded)} / ${formatFileBytes(total)}）…"
+                }
+              }
+            }
+          }
+          transferUploading = false
+          status = result
+        }
       }
     }
   }
@@ -295,34 +323,250 @@ fun QuickPhotoApp(
     }
   }
 
-  Scaffold(topBar = { TopAppBar(title = { Text("Quick Photo") }, actions = {
-    TextButton(onClick = { clipboardOpen = true }) { Text("剪贴板") }
-    TextButton(onClick = { receiverOpen = true }) { Text("接收文件") }
-    TextButton(onClick = { settingsOpen = true }) { Text("设置") }
-  }) }) { padding ->
-    Column(
-      modifier = Modifier.padding(padding).padding(24.dp).fillMaxSize().verticalScroll(rememberScrollState()),
-      verticalArrangement = Arrangement.spacedBy(18.dp), horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-      Text("拍摄、预览、再上传", style = MaterialTheme.typography.headlineMedium)
-      Text("当前拍摄方式：${captureMode.label}", style = MaterialTheme.typography.bodyMedium)
-      Text("上传地址：http://$host:$port/api/upload", style = MaterialTheme.typography.bodySmall)
-      Button(onClick = ::startSelectedCapture, modifier = Modifier.fillMaxWidth().height(58.dp).semantics(mergeDescendants = true) { }) { Text("开始拍摄") }
-      HorizontalDivider()
-      Text(status, style = MaterialTheme.typography.bodyLarge)
-      OutlinedButton(onClick = {
-        status = "正在搜索局域网服务器…"; DebugLogger.log("Broadcasting server discovery request")
-        scope.launch {
-          val server = discoverServer(context, (networkTimeoutSeconds * 1000).coerceIn(2500, 10000))
-          if (server == null) { status = "未发现服务器；请确认服务端已运行，并与手机在同一局域网"; DebugLogger.log("Discovery timed out") }
-          else { host = server.host; port = server.port.toString(); prefs.edit().putString(HOST, host).putString(PORT, port).apply(); status = "已发现服务器：${server.host}:${server.port}"; DebugLogger.log("Discovered ${server.host}:${server.port}") }
+  Scaffold(
+    containerColor = MaterialTheme.colorScheme.background,
+    topBar = {
+      TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(
+          containerColor = MaterialTheme.colorScheme.surface,
+          titleContentColor = MaterialTheme.colorScheme.onSurface
+        ),
+        title = {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Text(
+              "Quick Photo",
+              fontWeight = FontWeight.Bold,
+              style = MaterialTheme.typography.titleLarge
+            )
+            Surface(
+              color = MaterialTheme.colorScheme.primaryContainer,
+              shape = RoundedCornerShape(6.dp)
+            ) {
+              Text(
+                "v${BuildConfig.VERSION_NAME}",
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+              )
+            }
+          }
+        },
+        actions = {
+          TextButton(onClick = { clipboardOpen = true }) { Text("剪贴板") }
+          TextButton(onClick = { receiverOpen = true }) { Text("接收") }
+          TextButton(onClick = { settingsOpen = true }) { Text("设置") }
         }
-      }, modifier = Modifier.fillMaxWidth()) { Text("自动发现局域网服务器") }
-      OutlinedButton(onClick = { settingsOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("修改服务器与更新设置") }
-      OutlinedButton(onClick = { clipboardOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("剪贴板互传") }
-      OutlinedButton(onClick = { fileUploadLauncher.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) { Text("选择文件并发送到服务器") }
-      OutlinedButton(onClick = { checkUpdate(true) }, modifier = Modifier.fillMaxWidth()) { Text("检查应用更新 (v${BuildConfig.VERSION_NAME})") }
-      if (BuildConfig.DEBUG) OutlinedButton(onClick = { debugOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("调试日志") }
+      )
+    }
+  ) { padding ->
+    Column(
+      modifier = Modifier
+        .padding(padding)
+        .padding(horizontal = 16.dp, vertical = 14.dp)
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState()),
+      verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+      // Card 1: Server connection & discovery
+      OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface)
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Text("服务器连接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(
+              Build.MODEL ?: "Android",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+          Text(
+            "http://$host:$port",
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.primary
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+              onClick = {
+                status = "正在搜索局域网服务器…"
+                DebugLogger.log("Broadcasting server discovery request")
+                scope.launch {
+                  val server = discoverServer(context, (networkTimeoutSeconds * 1000).coerceIn(2500, 10000))
+                  if (server == null) {
+                    status = "未发现服务器；请确认服务端已运行，并与手机在同一局域网"
+                    DebugLogger.log("Discovery timed out")
+                  } else {
+                    host = server.host
+                    port = server.port.toString()
+                    prefs.edit().putString(HOST, host).putString(PORT, port).apply()
+                    status = "已发现服务器：${server.host}:${server.port}"
+                    DebugLogger.log("Discovered ${server.host}:${server.port}")
+                  }
+                }
+              },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Text("自动发现服务器")
+            }
+            OutlinedButton(
+              onClick = { settingsOpen = true },
+              modifier = Modifier.weight(0.75f),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Text("设置参数")
+            }
+          }
+        }
+      }
+
+      // Card 2: Capture & Upload
+      OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface)
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Text("拍摄、预览、再上传", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+              listOf(CaptureMode.DOCUMENT to "文档扫描增强", CaptureMode.NORMAL to "普通相机").forEach { (option, label) ->
+                val selected = captureMode == option
+                Surface(
+                  onClick = {
+                    captureMode = option
+                    prefs.edit().putString(CAPTURE_MODE, option.preferenceValue).apply()
+                  },
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(8.dp),
+                  color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                  shadowElevation = if (selected) 1.dp else 0.dp
+                ) {
+                  Box(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    Text(
+                      label,
+                      style = MaterialTheme.typography.labelLarge,
+                      fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                      color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                }
+              }
+            }
+          }
+          Button(
+            onClick = ::startSelectedCapture,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(54.dp)
+              .semantics(mergeDescendants = true) { },
+            shape = RoundedCornerShape(12.dp)
+          ) {
+            Text("开始拍摄", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+          }
+          OutlinedButton(
+            onClick = { fileUploadLauncher.launch(arrayOf("*/*")) },
+            enabled = !transferUploading,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp)
+          ) {
+            Text(if (transferUploading) "正在上传大文件…" else "选择文件并发送到服务器")
+          }
+        }
+      }
+
+      // Card 3: Status & Progress
+      OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface)
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("运行状态", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+          Text(
+            status,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (status.contains("失败") || status.contains("无效")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+          )
+          if (transferUploading) {
+            if (transferTotal > 0L) {
+              val progress = (transferLoaded.toFloat() / transferTotal.toFloat()).coerceIn(0f, 1f)
+              LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+              Text(
+                "${formatFileBytes(transferLoaded)} / ${formatFileBytes(transferTotal)} (${(progress * 100).toInt()}%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+            } else {
+              LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+          }
+        }
+      }
+
+      // Card 4: Quick Actions
+      OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface)
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text("设备互传与维护", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            FilledTonalButton(
+              onClick = { receiverOpen = true },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Text("接收服务器文件")
+            }
+            FilledTonalButton(
+              onClick = { clipboardOpen = true },
+              modifier = Modifier.weight(1f),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Text("剪贴板互传")
+            }
+          }
+          OutlinedButton(
+            onClick = { checkUpdate(true) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp)
+          ) {
+            Text("检查应用更新 (v${BuildConfig.VERSION_NAME})")
+          }
+          if (BuildConfig.DEBUG) {
+            OutlinedButton(
+              onClick = { debugOpen = true },
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp)
+            ) {
+              Text("调试日志")
+            }
+          }
+        }
+      }
     }
   }
 
@@ -356,13 +600,16 @@ private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds
   val scope = rememberCoroutineScope()
   var files by remember { mutableStateOf<List<RemoteDelivery>>(emptyList()) }
   var status by remember { mutableStateOf("可测试连接后刷新服务器文件列表") }
+  var downloadingToken by remember { mutableStateOf<String?>(null) }
+  var downloadLoaded by remember { mutableLongStateOf(0L) }
+  var downloadTotal by remember { mutableLongStateOf(0L) }
   fun configOrNull() = parseServerConfig(host, port)
   fun refresh() {
     val config = configOrNull() ?: run { status = "服务器地址或端口无效"; return }
     status = "正在读取文件列表…"
     scope.launch {
       val result = withContext(Dispatchers.IO) { heartbeatAndFetchInbox(config, deviceId, deviceName, networkTimeoutSeconds) }
-      result.fold({ received -> files = received; status = "已读取 ${received.size} 个文件" }, { error -> status = "读取失败：${error.message ?: "网络错误"}" })
+      result.fold({ received -> files = received; status = "设备已在线 · 已读取 ${received.size} 个文件" }, { error -> status = "读取失败：${error.message ?: "网络错误"}" })
     }
   }
   LaunchedEffect(host, port, deviceId, networkTimeoutSeconds) {
@@ -374,10 +621,21 @@ private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds
   }
   AlertDialog(
     onDismissRequest = onDismiss,
-    title = { Text("接收服务器文件") },
+    title = { Text("接收服务器文件", fontWeight = FontWeight.SemiBold) },
     text = {
-      Column(modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("服务器：http://$host:$port", style = MaterialTheme.typography.bodySmall)
+      Column(modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Text(
+            "服务器：http://$host:$port · 设备：$deviceName",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace
+          )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(onClick = {
             val config = configOrNull()
@@ -385,40 +643,105 @@ private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds
               status = "正在测试连接…"
               scope.launch { status = withContext(Dispatchers.IO) { testServerHealth(config, networkTimeoutSeconds) } }
             }
-          }, modifier = Modifier.weight(1f)) { Text("测试连接") }
-          Button(onClick = ::refresh, modifier = Modifier.weight(1f)) { Text("刷新文件") }
+          }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("测试连接") }
+          Button(onClick = ::refresh, enabled = downloadingToken == null, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("刷新文件") }
         }
-        Text(status, style = MaterialTheme.typography.bodySmall)
+        Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         files.forEach { file ->
-          HorizontalDivider()
-          Text(file.name, style = MaterialTheme.typography.bodyMedium)
-          Text("${formatFileBytes(file.bytes)} · ${file.contentType}", style = MaterialTheme.typography.bodySmall)
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = {
-              val config = configOrNull() ?: return@OutlinedButton
-              status = "正在接收 ${file.name}…"
-              scope.launch { status = withContext(Dispatchers.IO) { downloadDelivery(context, config, deviceId, file, saveLocation, networkTimeoutSeconds) } }
-            }, modifier = Modifier.weight(1f)) { Text("接收并保存") }
-            if (file.contentType.startsWith("text/") || file.name.endsWith(".txt", ignoreCase = true) || file.name.contains("clipboard", ignoreCase = true)) {
-              OutlinedButton(onClick = {
-                val config = configOrNull() ?: return@OutlinedButton
-                status = "正在读取文本…"
-                scope.launch {
-                  val text = withContext(Dispatchers.IO) { readDeliveryText(config, deviceId, file, networkTimeoutSeconds) }
-                  if (text != null) {
-                    setSystemClipboardText(context, text)
-                    status = "已复制到手机剪贴板"
-                    Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-                  } else {
-                    status = "读取文本失败"
-                  }
+          OutlinedCard(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+          ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                file.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+              )
+              Text(
+                "${formatFileBytes(file.bytes)} · ${file.contentType}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+              if (downloadingToken == file.token) {
+                val total = if (downloadTotal > 0L) downloadTotal else file.bytes
+                if (total > 0L) {
+                  val progress = (downloadLoaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                  LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                  Text(
+                    "已接收 ${(progress * 100).toInt()}% · ${formatFileBytes(downloadLoaded)} / ${formatFileBytes(total)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                  )
+                } else {
+                  LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-              }, modifier = Modifier.weight(1f)) { Text("复制文本") }
+              }
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                  onClick = {
+                    val config = configOrNull() ?: return@Button
+                    if (downloadingToken != null) return@Button
+                    downloadingToken = file.token
+                    downloadLoaded = 0L
+                    downloadTotal = file.bytes
+                    status = "正在接收 ${file.name}…"
+                    scope.launch {
+                      val result = withContext(Dispatchers.IO) {
+                        downloadDelivery(context, config, deviceId, file, saveLocation, networkTimeoutSeconds) { loaded, total ->
+                          scope.launch(Dispatchers.Main) {
+                            downloadLoaded = loaded
+                            downloadTotal = total
+                            if (total > 0L) {
+                              val pct = ((loaded * 100L) / total).toInt().coerceIn(0, 100)
+                              status = "正在接收 ${file.name}（$pct% · ${formatFileBytes(loaded)} / ${formatFileBytes(total)}）…"
+                            }
+                          }
+                        }
+                      }
+                      downloadingToken = null
+                      status = result
+                      if (!result.startsWith("接收失败")) {
+                        refresh()
+                      }
+                    }
+                  },
+                  enabled = downloadingToken == null,
+                  modifier = Modifier.weight(1f),
+                  shape = RoundedCornerShape(8.dp)
+                ) {
+                  Text(if (downloadingToken == file.token) "接收中…" else "接收并保存")
+                }
+                if (file.contentType.startsWith("text/") || file.name.endsWith(".txt", ignoreCase = true) || file.name.contains("clipboard", ignoreCase = true)) {
+                  OutlinedButton(
+                    onClick = {
+                      val config = configOrNull() ?: return@OutlinedButton
+                      status = "正在读取文本…"
+                      scope.launch {
+                        val text = withContext(Dispatchers.IO) { readDeliveryText(config, deviceId, file, networkTimeoutSeconds) }
+                        if (text != null) {
+                          setSystemClipboardText(context, text)
+                          status = "已复制到手机剪贴板"
+                          Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                        } else {
+                          status = "读取文本失败"
+                        }
+                      }
+                    },
+                    enabled = downloadingToken == null,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(8.dp)
+                  ) { Text("复制文本") }
+                }
+              }
             }
           }
         }
-        OutlinedButton(onClick = { openReceiveFolder(context, saveLocation) }, modifier = Modifier.fillMaxWidth()) { Text("快速打开保存文件夹") }
-        if (files.isEmpty()) Text("刷新后将在这里显示服务器已接收的文件。", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { openReceiveFolder(context, saveLocation) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) { Text("快速打开保存文件夹") }
+        if (files.isEmpty()) Text("刷新后将在这里显示服务器已接收的文件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
     },
     confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
@@ -979,26 +1302,74 @@ private fun heartbeatAndFetchInbox(config: ServerConfig, deviceId: String, devic
     val entries = org.json.JSONObject(response.body?.string().orEmpty()).getJSONArray("deliveries")
     List(entries.length()) { index ->
       val item = entries.getJSONObject(index)
-      RemoteDelivery(item.getString("token"), item.getString("filename"), item.getLong("bytes"), item.optString("contentType", "application/octet-stream"))
+      val displayName = item.optString("displayName").ifBlank { item.getString("filename") }
+      RemoteDelivery(item.getString("token"), displayName, item.getLong("bytes"), item.optString("contentType", "application/octet-stream"))
     }
   }
 }
 
-private fun downloadDelivery(context: Context, config: ServerConfig, deviceId: String, file: RemoteDelivery, saveLocation: ReceiveSaveLocation, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
+private fun downloadDelivery(
+  context: Context,
+  config: ServerConfig,
+  deviceId: String,
+  file: RemoteDelivery,
+  saveLocation: ReceiveSaveLocation,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS,
+  onProgress: (Long, Long) -> Unit = { _, _ -> }
+): String = try {
   val safeName = file.name.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[^a-zA-Z0-9._-]"), "_")
   if (safeName.isBlank()) return "接收失败：文件名无效"
-  val client = createHttpClient(timeoutSeconds)
+  val client = createTransferHttpClient(timeoutSeconds)
   val deliveryUrl = "http://${config.host}:${config.port}/api/devices/${Uri.encode(deviceId)}/inbox/${Uri.encode(file.token)}"
-  val bytes = client.newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
+  val saved = client.newCall(Request.Builder().url(deliveryUrl).get().build()).execute().use { response ->
     if (!response.isSuccessful) return "接收失败：HTTP ${response.code}"
-    response.body?.bytes() ?: return "接收失败：空响应"
-  }
-  val saved = saveReceivedFile(context, safeName, file.contentType, bytes, saveLocation) ?: return "接收失败：无法写入保存位置"
-  client.newCall(Request.Builder().url(deliveryUrl).delete().build()).execute().close()
+    val body = response.body ?: return "接收失败：空响应"
+    val totalBytes = body.contentLength().takeIf { it > 0L } ?: file.bytes
+    body.byteStream().use { stream ->
+      saveReceivedStream(context, safeName, file.contentType, stream, totalBytes, saveLocation, onProgress)
+    }
+  } ?: return "接收失败：无法写入保存位置"
+  runCatching { client.newCall(Request.Builder().url(deliveryUrl).delete().build()).execute().close() }
   "已保存到${saved}"
-} catch (error: Exception) { "接收失败：${error.message ?: "网络错误"}" }
+} catch (error: Throwable) {
+  DebugLogger.log("Download failed: ${error.javaClass.simpleName}: ${error.message}")
+  "接收失败：${error.message ?: "网络错误"}"
+}
 
-private fun saveReceivedFile(context: Context, name: String, contentType: String, bytes: ByteArray, location: ReceiveSaveLocation): String? = try {
+private fun copyStreamWithProgress(
+  input: InputStream,
+  output: java.io.OutputStream,
+  totalBytes: Long,
+  onProgress: (Long, Long) -> Unit
+) {
+  val buffer = ByteArray(64 * 1024)
+  var loaded = 0L
+  var lastReported = 0L
+  while (true) {
+    val read = input.read(buffer)
+    if (read < 0) break
+    if (read > 0) {
+      output.write(buffer, 0, read)
+      loaded += read
+      if (loaded - lastReported >= 128L * 1024L || (totalBytes > 0L && loaded >= totalBytes)) {
+        lastReported = loaded
+        onProgress(loaded, totalBytes)
+      }
+    }
+  }
+  output.flush()
+  onProgress(loaded, maxOf(totalBytes, loaded))
+}
+
+private fun saveReceivedStream(
+  context: Context,
+  name: String,
+  contentType: String,
+  inputStream: InputStream,
+  totalBytes: Long,
+  location: ReceiveSaveLocation,
+  onProgress: (Long, Long) -> Unit
+): String? = try {
   if (location == ReceiveSaveLocation.SYSTEM_DOWNLOADS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
     val values = android.content.ContentValues().apply {
       put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -1009,16 +1380,32 @@ private fun saveReceivedFile(context: Context, name: String, contentType: String
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
     try {
-      resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return null
+      val out = resolver.openOutputStream(uri) ?: run {
+        resolver.delete(uri, null, null)
+        return null
+      }
+      out.use { copyStreamWithProgress(inputStream, it, totalBytes, onProgress) }
       resolver.update(uri, android.content.ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
       "系统下载/Quick Photo/$name"
-    } catch (error: Exception) { resolver.delete(uri, null, null); throw error }
+    } catch (error: Throwable) {
+      resolver.delete(uri, null, null)
+      throw error
+    }
   } else {
     val folder = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Received").also { it.mkdirs() }
-    FileOutputStream(File(folder, name)).use { it.write(bytes) }
-    "应用专属存储/$name"
+    val target = File(folder, name)
+    try {
+      FileOutputStream(target).use { copyStreamWithProgress(inputStream, it, totalBytes, onProgress) }
+      "应用专属存储/$name"
+    } catch (error: Throwable) {
+      target.delete()
+      throw error
+    }
   }
-} catch (_: Exception) { null }
+} catch (error: Throwable) {
+  DebugLogger.log("Save stream failed: ${error.javaClass.simpleName}: ${error.message}")
+  null
+}
 
 private fun openReceiveFolder(context: Context, location: ReceiveSaveLocation) {
   try {
@@ -1040,22 +1427,115 @@ private fun waitForServerNotification(config: ServerConfig, deviceId: String, ti
 private fun formatFileBytes(bytes: Long): String =
   if (bytes < 1024 * 1024) "${(bytes + 1023) / 1024} KB" else String.format(Locale.US, "%.2f MB", bytes / 1024f / 1024f)
 
-private fun uploadGenericFile(context: Context, uri: Uri, endpoint: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
+private const val CHUNK_SIZE_BYTES = 5 * 1024 * 1024
+
+private fun uploadGenericFile(
+  context: Context,
+  uri: Uri,
+  endpoint: String,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS,
+  onProgress: (Long, Long) -> Unit = { _, _ -> }
+): String = try {
   val name = queryDisplayName(context, uri) ?: "upload.bin"
-  val temp = File.createTempFile("upload_", "_${name.takeLast(40)}", context.cacheDir)
-  context.contentResolver.openInputStream(uri)?.use { input -> temp.outputStream().use(input::copyTo) } ?: return "无法读取文件"
+  val totalSize = queryFileSize(context, uri)
   val type = context.contentResolver.getType(uri) ?: "application/octet-stream"
-  val body = MultipartBody.Builder().setType(MultipartBody.FORM)
-    .addFormDataPart("file", name, temp.asRequestBody(type.toMediaType())).build()
-  createHttpClient(timeoutSeconds).newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
-    if (response.isSuccessful) "文件已发送到服务器" else "文件上传失败：HTTP ${response.code}"
-  }.also { temp.delete() }
-} catch (error: Exception) { "文件上传失败：${error.message ?: "网络错误"}" }
+  val client = createTransferHttpClient(timeoutSeconds)
+
+  if (totalSize > CHUNK_SIZE_BYTES.toLong()) {
+    val totalChunks = ((totalSize + CHUNK_SIZE_BYTES - 1L) / CHUNK_SIZE_BYTES).toInt()
+    val initJson = org.json.JSONObject()
+      .put("filename", name)
+      .put("mimeType", type)
+      .put("totalBytes", totalSize)
+      .put("totalChunks", totalChunks)
+      .toString()
+    val uploadId = client.newCall(
+      Request.Builder()
+        .url("$endpoint/init")
+        .post(initJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+    ).execute().use { res ->
+      val bodyStr = res.body?.string().orEmpty()
+      if (!res.isSuccessful) {
+        val msg = runCatching { org.json.JSONObject(bodyStr).optString("error") }.getOrNull().orEmpty()
+        return "文件上传失败：${msg.ifBlank { "HTTP ${res.code}" }}"
+      }
+      org.json.JSONObject(bodyStr).getString("uploadId")
+    }
+
+    try {
+      val input = context.contentResolver.openInputStream(uri) ?: return "无法读取文件"
+      var uploadedBytes = 0L
+      val chunkBuf = ByteArray(CHUNK_SIZE_BYTES)
+      input.use { stream ->
+        for (index in 0 until totalChunks) {
+          var filled = 0
+          while (filled < CHUNK_SIZE_BYTES) {
+            val r = stream.read(chunkBuf, filled, CHUNK_SIZE_BYTES - filled)
+            if (r < 0) break
+            filled += r
+          }
+          if (filled <= 0) break
+          val chunkBody = chunkBuf.toRequestBody("application/octet-stream".toMediaType(), 0, filled)
+          client.newCall(
+            Request.Builder()
+              .url("$endpoint/chunk/${Uri.encode(uploadId)}/$index")
+              .post(chunkBody)
+              .build()
+          ).execute().use { chunkRes ->
+            if (!chunkRes.isSuccessful) {
+              val bodyStr = chunkRes.body?.string().orEmpty()
+              val msg = runCatching { org.json.JSONObject(bodyStr).optString("error") }.getOrNull().orEmpty()
+              error(msg.ifBlank { "分片 #$index HTTP ${chunkRes.code}" })
+            }
+          }
+          uploadedBytes += filled.toLong()
+          onProgress(uploadedBytes, totalSize)
+        }
+      }
+      val completeJson = org.json.JSONObject().put("uploadId", uploadId).toString()
+      client.newCall(
+        Request.Builder()
+          .url("$endpoint/complete")
+          .post(completeJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+          .build()
+      ).execute().use { completeRes ->
+        if (completeRes.isSuccessful) "文件已发送到服务器：$name"
+        else "文件上传失败：HTTP ${completeRes.code}"
+      }
+    } catch (error: Throwable) {
+      runCatching {
+        client.newCall(Request.Builder().url("$endpoint/chunk/${Uri.encode(uploadId)}").delete().build()).execute().close()
+      }
+      throw error
+    }
+  } else {
+    val temp = File.createTempFile("upload_", "_${name.takeLast(40)}", context.cacheDir)
+    try {
+      context.contentResolver.openInputStream(uri)?.use { input -> temp.outputStream().use(input::copyTo) } ?: return "无法读取文件"
+      val fileLen = temp.length()
+      onProgress(0L, fileLen)
+      val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+        .addFormDataPart("file", name, temp.asRequestBody(type.toMediaType())).build()
+      client.newCall(Request.Builder().url(endpoint).post(body).build()).execute().use { response ->
+        onProgress(fileLen, fileLen)
+        if (response.isSuccessful) "文件已发送到服务器：$name" else "文件上传失败：HTTP ${response.code}"
+      }
+    } finally {
+      temp.delete()
+    }
+  }
+} catch (error: Throwable) { "文件上传失败：${error.message ?: "网络错误"}" }
 
 private fun queryDisplayName(context: Context, uri: Uri): String? =
   context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
     if (cursor.moveToFirst()) cursor.getString(0) else null
   }
+
+private fun queryFileSize(context: Context, uri: Uri): Long =
+  context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+  } ?: -1L
 
 private fun uploadPhoto(context: Context, uri: Uri, endpoint: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): String = try {
   val input = context.contentResolver.openInputStream(uri) ?: return "无法读取照片"

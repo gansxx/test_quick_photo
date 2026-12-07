@@ -4,6 +4,7 @@ import type { ClipboardItem, RemoteDevice } from "../lib/types"
 import type { ServerConfig } from "../lib/serverConfig"
 import { buildApiUrl } from "../lib/serverConfig"
 import { DebugLogger } from "../lib/debugLogger"
+import { readJsonResponse } from "../lib/transfer"
 
 interface ClipboardPanelProps {
   config: ServerConfig | null
@@ -31,16 +32,19 @@ export function ClipboardPanel({ config, deviceName }: ClipboardPanelProps) {
         fetch(buildApiUrl(config, "/api/clipboard")),
         fetch(buildApiUrl(config, "/api/devices")),
       ])
-      if (!clipRes.ok) throw new Error(`HTTP ${clipRes.status}`)
-      const clipData = (await clipRes.json()) as {
+      const clipParsed = await readJsonResponse<{
         clipboard?: ClipboardItem | null
         history?: ClipboardItem[]
+        error?: string
+      }>(clipRes)
+      if (!clipRes.ok || !clipParsed.data) {
+        throw new Error(clipParsed.data?.error || clipParsed.errorText || `HTTP ${clipRes.status}`)
       }
-      setLatest(clipData.clipboard ?? null)
-      setHistory(clipData.history ?? [])
+      setLatest(clipParsed.data.clipboard ?? null)
+      setHistory(clipParsed.data.history ?? [])
       if (devRes.ok) {
-        const devData = (await devRes.json()) as { devices?: RemoteDevice[] }
-        setDevices(devData.devices ?? [])
+        const devParsed = await readJsonResponse<{ devices?: RemoteDevice[] }>(devRes)
+        setDevices(devParsed.data?.devices ?? [])
       }
     } catch (err: unknown) {
       setStatus(`获取失败：${err instanceof Error ? err.message : "网络错误"}`)
@@ -89,9 +93,9 @@ export function ClipboardPanel({ config, deviceName }: ClipboardPanelProps) {
           deviceId: targetDeviceId || undefined,
         }),
       })
-      const result = (await res.json()) as { ok?: boolean; error?: string }
-      if (!res.ok || !result.ok) {
-        throw new Error(result.error || `HTTP ${res.status}`)
+      const parsed = await readJsonResponse<{ ok?: boolean; error?: string }>(res)
+      if (!res.ok || !parsed.data?.ok) {
+        throw new Error(parsed.data?.error || parsed.errorText || `HTTP ${res.status}`)
       }
       setText("")
       setStatus("已发送至服务器剪贴板")

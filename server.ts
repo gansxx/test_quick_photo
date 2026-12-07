@@ -1,21 +1,30 @@
-import express from "express"
+import express, { type NextFunction, type Request, type Response } from "express"
 import multer from "multer"
+import crypto from "node:crypto"
 import dgram from "node:dgram"
+import { createReadStream } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { readFile } from "node:fs/promises"
+import { mkdir, stat, unlink } from "node:fs/promises"
 import { cleanupJpgFiles, contentTypeFor, isSafeFilename, listUploadedFiles } from "./server-lib/files.ts"
-import { saveFileBuffer, savePhotoBuffer } from "./server-lib/upload.ts"
+import { saveFileFromPath, savePhotoFromPath } from "./server-lib/upload.ts"
 import { getLatestClipboard, listClipboardHistory, setClipboard } from "./server-lib/clipboard.ts"
 import {
   acknowledgeDelivery,
   createDeliveryFromBuffer,
+  createDeliveryFromFile,
   getDelivery,
   heartbeatDevice,
   inbox,
   listDevices,
   waitForInboxUpdate,
 } from "./server-lib/transfers.ts"
+import {
+  abortChunkSession,
+  completeChunkSession,
+  initChunkSession,
+  saveChunkPart,
+} from "./server-lib/chunkedUpload.ts"
 import { getDataDir, getServerSettings, type ServerSettings, updateServerSettings } from "./server-lib/settings.ts"
 
 const DEFAULT_PORT = 5008
@@ -51,10 +60,25 @@ process.on("unhandledRejection", (reason) => {
   debugError("process", "Unhandled promise rejection", reason)
 })
 
+const MAX_UPLOAD_BYTES = Number(
+  process.env.QUICK_PHOTO_MAX_FILE_SIZE_BYTES ?? 4 * 1024 * 1024 * 1024
+)
+
 const app = express()
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 100 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      const tmpDir = path.join(getDataDir(), "uploads", ".tmp")
+      mkdir(tmpDir, { recursive: true })
+        .then(() => cb(null, tmpDir))
+        .catch((err) => cb(err as Error, tmpDir))
+    },
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname || "").replace(/[^a-zA-Z0-9.]/g, "").slice(0, 16)
+      cb(null, `upload_${Date.now()}_${crypto.randomUUID()}${safeExt}`)
+    },
+  }),
+  limits: { fileSize: MAX_UPLOAD_BYTES },
 })
 
 app.use(express.json({ limit: "10mb" }))
@@ -107,31 +131,43 @@ app.get("/api/discover", (req, res) => {
   })
 })
 
-app.post("/api/upload", upload.single("photo"), async (req, res) => {
+app.post("/api/upload", upload.single("photo"), async (req, res, next) => {
   const file = req.file
   if (!file) {
     res.status(400).json({ error: "请以 photo 字段提交图片" })
     return
   }
-  const result = await savePhotoBuffer({
-    buffer: file.buffer,
-    mimeType: file.mimetype || "image/jpeg",
-  })
-  res.status(result.status).json(result.body)
+  try {
+    const result = await savePhotoFromPath({
+      filePath: file.path,
+      size: file.size,
+      mimeType: file.mimetype || "image/jpeg",
+    })
+    res.status(result.status).json(result.body)
+  } catch (err) {
+    await unlink(file.path).catch(() => undefined)
+    next(err)
+  }
 })
 
-app.post("/api/upload-file", upload.single("file"), async (req, res) => {
+app.post("/api/upload-file", upload.single("file"), async (req, res, next) => {
   const file = req.file
   if (!file) {
     res.status(400).json({ error: "请以 file 字段提交文件" })
     return
   }
-  const result = await saveFileBuffer({
-    buffer: file.buffer,
-    originalName: file.originalname || "upload.bin",
-    mimeType: file.mimetype || "application/octet-stream",
-  })
-  res.status(result.status).json(result.body)
+  try {
+    const result = await saveFileFromPath({
+      filePath: file.path,
+      size: file.size,
+      originalName: file.originalname || "upload.bin",
+      mimeType: file.mimetype || "application/octet-stream",
+    })
+    res.status(result.status).json(result.body)
+  } catch (err) {
+    await unlink(file.path).catch(() => undefined)
+    next(err)
+  }
 })
 
 app.get("/api/files", async (_, res) => {
@@ -144,11 +180,18 @@ app.get("/api/files/:name", async (req, res) => {
     res.status(404).send("Not found")
     return
   }
+  const filePath = path.join(getDataDir(), "uploads", name)
   try {
-    const bytes = await readFile(path.join(getDataDir(), "uploads", name))
+    const info = await stat(filePath)
     res.setHeader("Content-Type", contentTypeFor(name))
+    res.setHeader("Content-Length", String(info.size))
     res.setHeader("Cache-Control", "private, max-age=3600")
-    res.send(bytes)
+    const stream = createReadStream(filePath)
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(404).send("Not found")
+      else res.destroy()
+    })
+    stream.pipe(res)
   } catch {
     res.status(404).send("Not found")
   }
@@ -229,11 +272,23 @@ app.get("/api/devices/:id/inbox/:token", async (req, res) => {
     res.status(404).send("Not found")
     return
   }
+  const filePath = path.join(getDataDir(), "uploads", delivery.filename)
   try {
-    const bytes = await readFile(path.join(getDataDir(), "uploads", delivery.filename))
+    const info = await stat(filePath)
+    const downloadName = delivery.displayName || delivery.filename
+    const asciiFallback = downloadName.replace(/[^\x20-\x7E]/g, "_").replace(/"/g, "_")
     res.setHeader("Content-Type", delivery.contentType)
-    res.setHeader("Content-Disposition", `attachment; filename="${delivery.filename}"`)
-    res.send(bytes)
+    res.setHeader("Content-Length", String(info.size))
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`
+    )
+    const stream = createReadStream(filePath)
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(404).send("Not found")
+      else res.destroy()
+    })
+    stream.pipe(res)
   } catch {
     res.status(404).send("Not found")
   }
@@ -245,20 +300,86 @@ app.delete("/api/devices/:id/inbox/:token", async (req, res) => {
   res.status(ack ? 204 : 404).end()
 })
 
-app.post("/api/send", upload.single("file"), async (req, res) => {
+const rawChunkParser = express.raw({
+  type: "application/octet-stream",
+  limit: "20mb",
+})
+
+function registerChunkRoutes(prefix: "/api/send" | "/api/upload-file", kind: "send" | "upload-file") {
+  app.post(`${prefix}/init`, async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as {
+        deviceId?: string
+        filename?: string
+        mimeType?: string
+        totalBytes?: number
+        totalChunks?: number
+      }
+      const result = await initChunkSession({
+        kind,
+        deviceId: body.deviceId ? String(body.deviceId) : undefined,
+        filename: String(body.filename ?? "file.bin"),
+        mimeType: body.mimeType ? String(body.mimeType) : undefined,
+        totalBytes: Number(body.totalBytes ?? 0),
+        totalChunks: Number(body.totalChunks ?? 0),
+      })
+      res.status(result.status).json(result.body)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  app.post(`${prefix}/chunk/:uploadId/:index`, rawChunkParser, async (req, res, next) => {
+    try {
+      const uploadId = String(req.params.uploadId ?? "")
+      const index = Number.parseInt(String(req.params.index ?? ""), 10)
+      const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+      const result = await saveChunkPart(uploadId, index, data)
+      res.status(result.status).json(result.body)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  app.post(`${prefix}/complete`, async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as { uploadId?: string }
+      const result = await completeChunkSession(String(body.uploadId ?? ""))
+      res.status(result.status).json(result.body)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  app.delete(`${prefix}/chunk/:uploadId`, async (req, res) => {
+    await abortChunkSession(String(req.params.uploadId ?? ""))
+    res.status(204).end()
+  })
+}
+
+registerChunkRoutes("/api/send", "send")
+registerChunkRoutes("/api/upload-file", "upload-file")
+
+app.post("/api/send", upload.single("file"), async (req, res, next) => {
   const file = req.file
   const deviceId = String((req.body as { deviceId?: string } | undefined)?.deviceId ?? "")
   if (!file) {
     res.status(400).json({ error: "请选择要发送的文件" })
     return
   }
-  const result = await createDeliveryFromBuffer({
-    buffer: file.buffer,
-    originalName: file.originalname || "file.bin",
-    mimeType: file.mimetype || "application/octet-stream",
-    deviceId,
-  })
-  res.status(result.status).json(result.body)
+  try {
+    const result = await createDeliveryFromFile({
+      filePath: file.path,
+      size: file.size,
+      originalName: file.originalname || "file.bin",
+      mimeType: file.mimetype || "application/octet-stream",
+      deviceId,
+    })
+    res.status(result.status).json(result.body)
+  } catch (err) {
+    await unlink(file.path).catch(() => undefined)
+    next(err)
+  }
 })
 
 app.get("/api/settings", async (_, res) => {
@@ -301,6 +422,33 @@ app.post("/api/files/cleanup-jpg", async (_, res) => {
 
 app.all("/api/{*path}", (_, res) => {
   res.status(404).json({ ok: false, error: "API 路由不存在" })
+})
+
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (!req.originalUrl.startsWith("/api")) {
+    next(err)
+    return
+  }
+  debugError("api", `Unhandled API error on ${req.method} ${req.originalUrl}`, err)
+  if (err instanceof multer.MulterError) {
+    if (err.code === "LIMIT_FILE_SIZE") {
+      res.status(413).json({
+        ok: false,
+        error: `文件体积超出服务器限制（上限 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB）`,
+      })
+      return
+    }
+    res.status(400).json({ ok: false, error: `上传解析失败：${err.message}` })
+    return
+  }
+  if (err instanceof SyntaxError && "body" in err) {
+    res.status(400).json({ ok: false, error: "请求体 JSON 格式无效" })
+    return
+  }
+  res.status(500).json({
+    ok: false,
+    error: err instanceof Error ? err.message : "服务器内部错误",
+  })
 })
 
 function getLanIPv4Addresses(): string[] {
@@ -414,6 +562,7 @@ async function startServer() {
     }
 
     const addr = server.address()
+    server.requestTimeout = 0
     const lanAddresses = getLanIPv4Addresses()
     debugLog("http", `Quick Photo server listening on http://0.0.0.0:${PORT}`, {
       address: addr,

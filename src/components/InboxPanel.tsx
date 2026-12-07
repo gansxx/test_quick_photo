@@ -4,6 +4,7 @@ import type { ReceiveSaveLocation, RemoteDelivery } from "../lib/types"
 import type { ServerConfig } from "../lib/serverConfig"
 import { buildApiUrl, formatFileBytes, formatServerDisplay, serverTestStatus } from "../lib/serverConfig"
 import { DebugLogger } from "../lib/debugLogger"
+import { downloadBlobWithProgress, readJsonResponse, type TransferProgress } from "../lib/transfer"
 
 interface InboxPanelProps {
   config: ServerConfig | null
@@ -23,6 +24,8 @@ export function InboxPanel({
   const [deliveries, setDeliveries] = useState<RemoteDelivery[]>([])
   const [status, setStatus] = useState("正在登记设备并等待接收文件…")
   const [loading, setLoading] = useState(false)
+  const [downloadingToken, setDownloadingToken] = useState<string | null>(null)
+  const [downloadProgress, setDownloadProgress] = useState<TransferProgress | null>(null)
   const [previewText, setPreviewText] = useState<{ name: string; text: string } | null>(null)
   const activeRef = useRef(true)
 
@@ -39,16 +42,17 @@ export function InboxPanel({
         body: JSON.stringify({ id: deviceId, name: deviceName }),
       })
       if (!regRes.ok) {
-        throw new Error(`设备登记 HTTP ${regRes.status}`)
+        const errParsed = await readJsonResponse<{ error?: string }>(regRes)
+        throw new Error(errParsed.data?.error || errParsed.errorText || `设备登记 HTTP ${regRes.status}`)
       }
       const inboxRes = await fetch(
         buildApiUrl(config, `/api/devices/${encodeURIComponent(deviceId)}/inbox`)
       )
-      if (!inboxRes.ok) {
-        throw new Error(`HTTP ${inboxRes.status}`)
+      const inboxParsed = await readJsonResponse<{ deliveries?: RemoteDelivery[]; error?: string }>(inboxRes)
+      if (!inboxRes.ok || !inboxParsed.data) {
+        throw new Error(inboxParsed.data?.error || inboxParsed.errorText || `HTTP ${inboxRes.status}`)
       }
-      const data = (await inboxRes.json()) as { deliveries?: RemoteDelivery[] }
-      const list = data.deliveries ?? []
+      const list = inboxParsed.data.deliveries ?? []
       if (activeRef.current) {
         setDeliveries(list)
         setStatus(`设备已在线（${deviceName}）· 已读取 ${list.length} 个待接收文件`)
@@ -113,17 +117,24 @@ export function InboxPanel({
   }
 
   const handleDownloadAndAck = async (delivery: RemoteDelivery) => {
-    if (!config) return
+    if (!config || downloadingToken) return
     const displayName = delivery.displayName || delivery.filename
-    setStatus(`正在接收 ${displayName}…`)
+    setDownloadingToken(delivery.token)
+    setDownloadProgress({ loaded: 0, total: delivery.bytes, percent: 0 })
+    setStatus(`正在接收 ${displayName}（0%）…`)
     try {
       const url = buildApiUrl(
         config,
         `/api/devices/${encodeURIComponent(deviceId)}/inbox/${encodeURIComponent(delivery.token)}`
       )
-      const res = await fetch(url)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const blob = await res.blob()
+      const blob = await downloadBlobWithProgress(url, delivery.bytes, (progress) => {
+        setDownloadProgress(progress)
+        if (progress.percent !== null) {
+          setStatus(
+            `正在接收 ${displayName}（${progress.percent}% · ${formatFileBytes(progress.loaded)} / ${formatFileBytes(progress.total)}）…`
+          )
+        }
+      })
 
       if (saveLocation === "system_downloads" || !delivery.contentType.startsWith("text/")) {
         const objectUrl = URL.createObjectURL(blob)
@@ -145,6 +156,9 @@ export function InboxPanel({
       await refreshInbox()
     } catch (err: unknown) {
       setStatus(`接收失败：${err instanceof Error ? err.message : "网络错误"}`)
+    } finally {
+      setDownloadingToken(null)
+      setDownloadProgress(null)
     }
   }
 
@@ -279,12 +293,36 @@ export function InboxPanel({
                       <button
                         type="button"
                         onClick={() => void handleDownloadAndAck(item)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+                        disabled={downloadingToken !== null}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        接收并保存
+                        {downloadingToken === item.token ? "接收中…" : "接收并保存"}
                       </button>
                     </div>
+                    {downloadingToken === item.token && downloadProgress && (
+                      <div className="w-full space-y-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                          <div
+                            className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                            style={{ width: `${downloadProgress.percent ?? 0}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-between text-[11px] text-slate-500 tabular-nums">
+                          <span>
+                            {formatFileBytes(downloadProgress.loaded)}
+                            {downloadProgress.total > 0
+                              ? ` / ${formatFileBytes(downloadProgress.total)}`
+                              : ""}
+                          </span>
+                          <span>
+                            {downloadProgress.percent !== null
+                              ? `${downloadProgress.percent}%`
+                              : "接收中…"}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )
               })}

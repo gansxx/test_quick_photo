@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Copy, Download, ExternalLink, Image as ImageIcon, RefreshCw, Search, Send } from "lucide-react"
 import type { RemoteDevice, ServerSettings, UploadedFile } from "../lib/types"
 import type { ServerConfig } from "../lib/serverConfig"
 import { buildApiUrl, formatFileBytes } from "../lib/serverConfig"
 import { convertImageToPngBlob } from "../lib/imageProcessing"
+import {
+  readJsonResponse,
+  type TransferProgress,
+  uploadFileSmartWithProgress,
+} from "../lib/transfer"
 
 interface ServerFilesPanelProps {
   config: ServerConfig | null
@@ -21,13 +26,39 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
     autoDeleteJpgMaxAgeHours: 24,
   })
   const [loading, setLoading] = useState(false)
+  const [refreshingDevices, setRefreshingDevices] = useState(false)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [sendStatus, setSendStatus] = useState<string | null>(null)
+  const [sending, setSending] = useState(false)
+  const [sendProgress, setSendProgress] = useState<TransferProgress | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState("")
   const [filter, setFilter] = useState<FileFilter>("all")
   const [selectedDeviceId, setSelectedDeviceId] = useState("")
   const [sendFile, setSendFile] = useState<File | null>(null)
+  const sendFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const syncDevicesList = useCallback((list: RemoteDevice[]) => {
+    setDevices(list)
+    setSelectedDeviceId((prev) => {
+      if (list.length === 0) return ""
+      return list.some((d) => d.id === prev) ? prev : list[0].id
+    })
+  }, [])
+
+  const refreshDevices = useCallback(async () => {
+    if (!config) return
+    setRefreshingDevices(true)
+    try {
+      const res = await fetch(buildApiUrl(config, "/api/devices"))
+      const parsed = await readJsonResponse<{ devices?: RemoteDevice[]; error?: string }>(res)
+      if (parsed.ok && parsed.data) {
+        syncDevicesList(parsed.data.devices ?? [])
+      }
+    } finally {
+      setRefreshingDevices(false)
+    }
+  }, [config, syncDevicesList])
 
   const refreshAll = useCallback(async () => {
     if (!config) return
@@ -39,25 +70,21 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
         fetch(buildApiUrl(config, "/api/settings")),
       ])
       if (filesRes.ok) {
-        const data = (await filesRes.json()) as { files?: UploadedFile[] }
-        setFiles(data.files ?? [])
+        const parsed = await readJsonResponse<{ files?: UploadedFile[] }>(filesRes)
+        if (parsed.data) setFiles(parsed.data.files ?? [])
       }
       if (devicesRes.ok) {
-        const data = (await devicesRes.json()) as { devices?: RemoteDevice[] }
-        const list = data.devices ?? []
-        setDevices(list)
-        if (list.length > 0 && !list.some((d) => d.id === selectedDeviceId)) {
-          setSelectedDeviceId(list[0].id)
-        }
+        const parsed = await readJsonResponse<{ devices?: RemoteDevice[] }>(devicesRes)
+        if (parsed.data) syncDevicesList(parsed.data.devices ?? [])
       }
       if (settingsRes.ok) {
-        const data = (await settingsRes.json()) as { settings?: ServerSettings }
-        if (data.settings) setServerSettings(data.settings)
+        const parsed = await readJsonResponse<{ settings?: ServerSettings }>(settingsRes)
+        if (parsed.data?.settings) setServerSettings(parsed.data.settings)
       }
     } finally {
       setLoading(false)
     }
-  }, [config, selectedDeviceId])
+  }, [config, syncDevicesList])
 
   useEffect(() => {
     void refreshAll()
@@ -73,12 +100,13 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ copyUploadedImageToClipboard: checked }),
       })
-      const result = (await res.json()) as {
+      const parsed = await readJsonResponse<{
         ok?: boolean
         settings?: ServerSettings
         error?: string
-      }
-      if (res.ok && result.ok && result.settings) {
+      }>(res)
+      const result = parsed.data
+      if (res.ok && result?.ok && result.settings) {
         setServerSettings(result.settings)
         setSettingsStatus(
           result.settings.copyUploadedImageToClipboard
@@ -86,7 +114,7 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
             : "已关闭：客户端上传图片时不自动复制到系统剪贴板"
         )
       } else {
-        setSettingsStatus(`保存失败：${result.error || res.status}`)
+        setSettingsStatus(`保存失败：${result?.error || parsed.errorText || res.status}`)
       }
     } catch (err: unknown) {
       setSettingsStatus(`请求失败：${err instanceof Error ? err.message : "网络错误"}`)
@@ -95,25 +123,41 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
 
   const handleSendToDevice = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!config || !sendFile || !selectedDeviceId) return
-    setSendStatus("正在发送到目标设备…")
+    if (!config || !sendFile || !selectedDeviceId || sending) return
+    setSending(true)
+    setSendProgress({ loaded: 0, total: sendFile.size, percent: 0 })
+    setSendStatus(`正在发送到目标设备（0%）…`)
     try {
-      const form = new FormData()
-      form.append("file", sendFile)
-      form.append("deviceId", selectedDeviceId)
-      const res = await fetch(buildApiUrl(config, "/api/send"), {
-        method: "POST",
-        body: form,
+      const result = await uploadFileSmartWithProgress<{ ok?: boolean; error?: string }>({
+        endpointPrefix: buildApiUrl(config, "/api/send"),
+        file: sendFile,
+        fieldName: "file",
+        deviceId: selectedDeviceId,
+        onProgress: (progress) => {
+          setSendProgress(progress)
+          if (progress.percent !== null) {
+            setSendStatus(
+              `正在发送到目标设备（${progress.percent}% · ${formatFileBytes(progress.loaded)} / ${formatFileBytes(progress.total)}）…`
+            )
+          }
+        },
       })
-      const result = (await res.json()) as { error?: string }
-      if (!res.ok) {
-        setSendStatus(`发送失败：${result.error || res.status}`)
+      if (!result.ok) {
+        setSendStatus(
+          `发送失败：${result.data?.error || result.errorText || `HTTP ${result.status}`}`
+        )
       } else {
-        setSendStatus("已投递到目标设备收件箱")
+        setSendStatus(`已投递到目标设备收件箱（${sendFile.name}）`)
         setSendFile(null)
+        if (sendFileInputRef.current) {
+          sendFileInputRef.current.value = ""
+        }
       }
     } catch (err: unknown) {
       setSendStatus(`发送失败：${err instanceof Error ? err.message : "网络错误"}`)
+    } finally {
+      setSending(false)
+      setSendProgress(null)
     }
   }
 
@@ -190,24 +234,38 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
         <section className="rounded-xl border border-slate-200 bg-white p-6">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-slate-900">定向发送至在线设备</h2>
-            <span className="text-xs text-slate-500 tabular-nums">
-              {devices.length} 台设备在线
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs text-slate-500 tabular-nums">
+                {devices.length} 台设备在线
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshDevices()}
+                disabled={refreshingDevices}
+                title="探测新在线设备"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshingDevices ? "animate-spin" : ""}`} />
+                刷新设备
+              </button>
+            </div>
           </div>
           <p className="mt-1 text-xs text-slate-500">
             目标客户端须先打开“接收文件”界面以保持在线登记状态。
           </p>
           <form onSubmit={handleSendToDevice} className="mt-4 flex flex-wrap items-center gap-2.5">
             <input
+              ref={sendFileInputRef}
               type="file"
               onChange={(e) => setSendFile(e.target.files?.[0] ?? null)}
+              disabled={sending}
               required
-              className="max-w-full flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 file:mr-2.5 file:rounded file:border-0 file:bg-slate-100 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700"
+              className="max-w-full flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 file:mr-2.5 file:rounded file:border-0 file:bg-slate-100 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 disabled:opacity-60"
             />
             <select
               value={selectedDeviceId}
               onChange={(e) => setSelectedDeviceId(e.target.value)}
-              disabled={devices.length === 0}
+              disabled={devices.length === 0 || sending}
               className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 focus:border-blue-500 focus:outline-none disabled:opacity-60"
             >
               {devices.length === 0 ? (
@@ -222,13 +280,30 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
             </select>
             <button
               type="submit"
-              disabled={devices.length === 0 || !sendFile}
+              disabled={devices.length === 0 || !sendFile || sending}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Send className="h-3.5 w-3.5" />
-              发送至设备
+              {sending ? "发送中…" : "发送至设备"}
             </button>
           </form>
+          {sendProgress && (
+            <div className="mt-3 space-y-1">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                  style={{ width: `${sendProgress.percent ?? 0}%` }}
+                />
+              </div>
+              <div className="flex justify-between text-[11px] text-slate-500 tabular-nums">
+                <span>
+                  {formatFileBytes(sendProgress.loaded)}
+                  {sendProgress.total > 0 ? ` / ${formatFileBytes(sendProgress.total)}` : ""}
+                </span>
+                <span>{sendProgress.percent !== null ? `${sendProgress.percent}%` : "传输中…"}</span>
+              </div>
+            </div>
+          )}
           {sendStatus && <p className="mt-2.5 text-xs text-blue-700">{sendStatus}</p>}
         </section>
       </div>

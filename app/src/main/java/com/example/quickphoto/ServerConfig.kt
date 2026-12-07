@@ -31,8 +31,23 @@ fun createHttpClient(
     .build()
 }
 
+fun createTransferHttpClient(
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS,
+): OkHttpClient {
+  val safeTimeout = clampNetworkTimeoutSeconds(timeoutSeconds).toLong()
+  val ioTimeout = maxOf(60L, safeTimeout * 4L)
+  return OkHttpClient.Builder()
+    .connectTimeout(safeTimeout, TimeUnit.SECONDS)
+    .writeTimeout(ioTimeout, TimeUnit.SECONDS)
+    .readTimeout(ioTimeout, TimeUnit.SECONDS)
+    .callTimeout(0L, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
+    .build()
+}
+
 data class ServerConfig(val host: String, val port: Int) {
   fun uploadUrl() = "http://$host:$port/api/upload"
+  fun uploadFileUrl() = "http://$host:$port/api/upload-file"
   fun healthUrl() = "http://$host:$port/api/health"
   fun filesUrl() = "http://$host:$port/api/files"
   fun fileUrl(name: String) = "http://$host:$port/api/files/${android.net.Uri.encode(name)}"

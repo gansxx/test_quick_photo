@@ -77,11 +77,18 @@ jobs:
 
       - name: Build Android Debug and Release APKs
         env:
+          RELEASE_STORE_BASE64: ${{ secrets.RELEASE_STORE_BASE64 }}
           RELEASE_STORE_FILE: ${{ secrets.RELEASE_STORE_FILE }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          if [ -n "$RELEASE_STORE_BASE64" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            trap 'rm -f "$KEYSTORE_PATH"' EXIT
+            printf '%s' "$RELEASE_STORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH"
+            export RELEASE_STORE_FILE="$KEYSTORE_PATH"
+          fi
           gradle :app:assembleDebug :app:assembleRelease --no-daemon
 
       - name: Prepare Release Assets

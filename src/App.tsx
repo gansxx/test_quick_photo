@@ -15,10 +15,12 @@ import type {
 } from "./lib/types"
 import {
   buildApiUrl,
+  formatFileBytes,
   getDefaultServerHostPort,
   parseServerConfig,
   uploadStatus,
 } from "./lib/serverConfig"
+import { uploadFileSmartWithProgress, uploadFormWithProgress } from "./lib/transfer"
 import { DEFAULT_GITHUB_RELEASE_URL } from "./lib/appUpdate"
 import {
   deleteRetainedPhoto,
@@ -155,12 +157,17 @@ export function App() {
     try {
       const form = new FormData()
       form.append("photo", reviewPhoto.blob, `quick_photo_${Date.now()}.jpg`)
-      const res = await fetch(endpoint, { method: "POST", body: form })
-      const text = await res.text()
-      const msg = uploadStatus(res.status, text)
+      const result = await uploadFormWithProgress(endpoint, form, (progress) => {
+        if (progress.percent !== null) {
+          setStatus(
+            `正在上传… ${progress.percent}% (${formatFileBytes(progress.loaded)} / ${formatFileBytes(progress.total)})`
+          )
+        }
+      })
+      const msg = uploadStatus(result.status, result.rawText)
       setStatus(msg)
-      DebugLogger.log(`Upload completed: HTTP ${res.status}`)
-      if (res.ok) {
+      DebugLogger.log(`Upload completed: HTTP ${result.status}`)
+      if (result.ok) {
         setReviewPhoto(null)
       }
     } catch (err: unknown) {
@@ -177,18 +184,29 @@ export function App() {
       setStatus("服务器地址或端口无效")
       return
     }
-    setStatus(`正在上传文件 ${file.name}…`)
+    setStatus(`正在上传文件 ${file.name}（0%）…`)
     const endpoint = buildApiUrl(serverConfig, "/api/upload-file")
     DebugLogger.log(`Uploading generic file ${file.name} to ${endpoint}`)
     try {
-      const form = new FormData()
-      form.append("file", file, file.name)
-      const res = await fetch(endpoint, { method: "POST", body: form })
-      if (res.ok) {
+      const result = await uploadFileSmartWithProgress<{ ok?: boolean; error?: string }>({
+        endpointPrefix: endpoint,
+        file,
+        fieldName: "file",
+        onProgress: (progress) => {
+          if (progress.percent !== null) {
+            setStatus(
+              `正在上传文件 ${file.name}（${progress.percent}% · ${formatFileBytes(progress.loaded)} / ${formatFileBytes(progress.total)}）…`
+            )
+          }
+        },
+      })
+      if (result.ok) {
         setStatus(`文件已发送到服务器：${file.name}`)
         DebugLogger.log(`Generic file uploaded: ${file.name}`)
       } else {
-        setStatus(`文件上传失败：HTTP ${res.status}`)
+        setStatus(
+          `文件上传失败：${result.data?.error || result.errorText || `HTTP ${result.status}`}`
+        )
       }
     } catch (err: unknown) {
       setStatus(`文件上传失败：${err instanceof Error ? err.message : "网络错误"}`)
