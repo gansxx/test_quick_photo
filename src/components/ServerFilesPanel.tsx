@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Copy, Download, ExternalLink, Image as ImageIcon, RefreshCw, Search, Send } from "lucide-react"
+import { Copy, Download, ExternalLink, Image as ImageIcon, Pause, Play, RefreshCw, Search, Send, X } from "lucide-react"
 import type { RemoteDevice, ServerSettings, UploadedFile } from "../lib/types"
 import type { ServerConfig } from "../lib/serverConfig"
 import { buildApiUrl, formatFileBytes } from "../lib/serverConfig"
 import { convertImageToPngBlob } from "../lib/imageProcessing"
+import { readJsonResponse } from "../lib/transfer"
 import {
-  readJsonResponse,
-  type TransferProgress,
-  uploadFileSmartWithProgress,
-} from "../lib/transfer"
+  type P2pTransferHandle,
+  type P2pTransferSnapshot,
+  startP2pFileSend,
+} from "../lib/p2pTransfer"
 
 interface ServerFilesPanelProps {
   config: ServerConfig | null
@@ -30,13 +31,15 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [sendStatus, setSendStatus] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
-  const [sendProgress, setSendProgress] = useState<TransferProgress | null>(null)
+  const [p2pSnapshot, setP2pSnapshot] = useState<P2pTransferSnapshot | null>(null)
+  const [maxSpeedMbps, setMaxSpeedMbps] = useState<number>(0)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState("")
   const [filter, setFilter] = useState<FileFilter>("all")
   const [selectedDeviceId, setSelectedDeviceId] = useState("")
   const [sendFile, setSendFile] = useState<File | null>(null)
   const sendFileInputRef = useRef<HTMLInputElement | null>(null)
+  const p2pHandleRef = useRef<P2pTransferHandle | null>(null)
 
   const syncDevicesList = useCallback((list: RemoteDevice[]) => {
     setDevices(list)
@@ -90,6 +93,12 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
     void refreshAll()
   }, [refreshAll])
 
+  useEffect(() => {
+    return () => {
+      p2pHandleRef.current?.cancel()
+    }
+  }, [])
+
   const handleToggleCopyImage = async (checked: boolean) => {
     if (!config) return
     setServerSettings((prev) => ({ ...prev, copyUploadedImageToClipboard: checked }))
@@ -121,43 +130,68 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
     }
   }
 
+  const formatDeviceRouteLabel = (device: RemoteDevice) => {
+    if (device.p2pPort && device.p2pAddresses && device.p2pAddresses.length > 0) {
+      return `${device.name} · LAN 直连 (${device.p2pAddresses[0]}:${device.p2pPort})`
+    }
+    if (device.relayConnected) {
+      return `${device.name} · 零落盘内存流`
+    }
+    return `${device.name} · 在线待命`
+  }
+
+  const formatSpeed = (bps: number) => {
+    if (bps <= 0) return "0 KB/s"
+    if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(0)} KB/s`
+    return `${(bps / 1024 / 1024).toFixed(2)} MB/s`
+  }
+
   const handleSendToDevice = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!config || !sendFile || !selectedDeviceId || sending) return
+    const targetDevice = devices.find((d) => d.id === selectedDeviceId)
+    if (!targetDevice) {
+      setSendStatus("未找到目标设备，请先刷新设备列表")
+      return
+    }
     setSending(true)
-    setSendProgress({ loaded: 0, total: sendFile.size, percent: 0 })
-    setSendStatus(`正在发送到目标设备（0%）…`)
+    setSendStatus("正在建立点对点直连通道…")
+    const handle = startP2pFileSend({
+      config,
+      device: targetDevice,
+      file: sendFile,
+      maxBytesPerSec: maxSpeedMbps > 0 ? maxSpeedMbps * 1024 * 1024 : 0,
+      onUpdate: (snap) => {
+        setP2pSnapshot(snap)
+        if (snap.phase === "waiting_accept") {
+          setSendStatus(`已通过「${snap.endpointLabel}」连接，等待对端确认接收…`)
+        } else if (snap.phase === "transferring") {
+          const pct = snap.totalBytes > 0 ? Math.round((snap.ackedBytes / snap.totalBytes) * 100) : 100
+          setSendStatus(`点对点传输中（${snap.endpointLabel} · ${pct}%）`)
+        } else if (snap.phase === "paused") {
+          setSendStatus(snap.remotePaused ? "接收端请求暂停传输（流量控制）" : "传输已暂停")
+        }
+      },
+    })
+    p2pHandleRef.current = handle
     try {
-      const result = await uploadFileSmartWithProgress<{ ok?: boolean; error?: string }>({
-        endpointPrefix: buildApiUrl(config, "/api/send"),
-        file: sendFile,
-        fieldName: "file",
-        deviceId: selectedDeviceId,
-        onProgress: (progress) => {
-          setSendProgress(progress)
-          if (progress.percent !== null) {
-            setSendStatus(
-              `正在发送到目标设备（${progress.percent}% · ${formatFileBytes(progress.loaded)} / ${formatFileBytes(progress.total)}）…`
-            )
-          }
-        },
-      })
-      if (!result.ok) {
+      const finalSnap = await handle.promise
+      if (finalSnap.phase === "completed") {
         setSendStatus(
-          `发送失败：${result.data?.error || result.errorText || `HTTP ${result.status}`}`
+          `点对点直传完成（${finalSnap.endpointLabel}）：${finalSnap.savedPath || sendFile.name}`
         )
-      } else {
-        setSendStatus(`已投递到目标设备收件箱（${sendFile.name}）`)
         setSendFile(null)
         if (sendFileInputRef.current) {
           sendFileInputRef.current.value = ""
         }
+      } else if (finalSnap.phase === "cancelled") {
+        setSendStatus("已取消本次点对点传输")
+      } else {
+        setSendStatus(`传输失败：${finalSnap.error || "连接中断"}`)
       }
-    } catch (err: unknown) {
-      setSendStatus(`发送失败：${err instanceof Error ? err.message : "网络错误"}`)
     } finally {
+      p2pHandleRef.current = null
       setSending(false)
-      setSendProgress(null)
     }
   }
 
@@ -233,7 +267,7 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
 
         <section className="rounded-xl border border-slate-200 bg-white p-6">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-slate-900">定向发送至在线设备</h2>
+            <h2 className="text-base font-semibold text-slate-900">点对点直连传输（P2P）</h2>
             <div className="flex items-center gap-2.5">
               <span className="text-xs text-slate-500 tabular-nums">
                 {devices.length} 台设备在线
@@ -251,7 +285,7 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
             </div>
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            目标客户端须先打开“接收文件”界面以保持在线登记状态。
+            文件不经服务端磁盘落盘，优先局域网点对点直连 Android 端，不支持直连时自动切换零落盘内存流并启用滑动窗口流控。
           </p>
           <form onSubmit={handleSendToDevice} className="mt-4 flex flex-wrap items-center gap-2.5">
             <input
@@ -273,10 +307,22 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
               ) : (
                 devices.map((device) => (
                   <option key={device.id} value={device.id}>
-                    {device.name}
+                    {formatDeviceRouteLabel(device)}
                   </option>
                 ))
               )}
+            </select>
+            <select
+              value={maxSpeedMbps}
+              onChange={(e) => setMaxSpeedMbps(Number(e.target.value))}
+              disabled={sending}
+              title="发送端流量整形限速"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-700 focus:border-blue-500 focus:outline-none disabled:opacity-60"
+            >
+              <option value={0}>不限速</option>
+              <option value={5}>限速 5 MB/s</option>
+              <option value={20}>限速 20 MB/s</option>
+              <option value={50}>限速 50 MB/s</option>
             </select>
             <button
               type="submit"
@@ -284,23 +330,84 @@ export function ServerFilesPanel({ config }: ServerFilesPanelProps) {
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Send className="h-3.5 w-3.5" />
-              {sending ? "发送中…" : "发送至设备"}
+              {sending ? "传输中…" : "直连发送"}
             </button>
           </form>
-          {sendProgress && (
-            <div className="mt-3 space-y-1">
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+          {p2pSnapshot && (sending || p2pSnapshot.phase === "completed" || p2pSnapshot.phase === "error") && (
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
+                  <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[11px] font-semibold text-blue-800">
+                    {p2pSnapshot.mode === "direct" ? "LAN 直连 P2P" : "零落盘内存流"}
+                  </span>
+                  <span className="truncate max-w-[200px]">{p2pSnapshot.name}</span>
+                </span>
+                <span className="text-[11px] text-slate-500 tabular-nums">
+                  {formatSpeed(p2pSnapshot.speedBps)}
+                  {p2pSnapshot.etaSeconds !== null && sending
+                    ? ` · 剩余 ${p2pSnapshot.etaSeconds}s`
+                    : ""}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
                 <div
-                  className="h-full rounded-full bg-blue-600 transition-all duration-150"
-                  style={{ width: `${sendProgress.percent ?? 0}%` }}
+                  className={`h-full rounded-full transition-all duration-150 ${
+                    p2pSnapshot.phase === "error"
+                      ? "bg-red-500"
+                      : p2pSnapshot.phase === "completed"
+                        ? "bg-emerald-600"
+                        : "bg-blue-600"
+                  }`}
+                  style={{
+                    width: `${
+                      p2pSnapshot.totalBytes > 0
+                        ? Math.min(
+                            100,
+                            Math.round((p2pSnapshot.ackedBytes / p2pSnapshot.totalBytes) * 100)
+                          )
+                        : 0
+                    }%`,
+                  }}
                 />
               </div>
-              <div className="flex justify-between text-[11px] text-slate-500 tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 tabular-nums">
                 <span>
-                  {formatFileBytes(sendProgress.loaded)}
-                  {sendProgress.total > 0 ? ` / ${formatFileBytes(sendProgress.total)}` : ""}
+                  已确认 {formatFileBytes(p2pSnapshot.ackedBytes)} /{" "}
+                  {formatFileBytes(p2pSnapshot.totalBytes)} · 流控在途{" "}
+                  {formatFileBytes(p2pSnapshot.inFlightBytes)} /{" "}
+                  {formatFileBytes(p2pSnapshot.windowBytes)}
                 </span>
-                <span>{sendProgress.percent !== null ? `${sendProgress.percent}%` : "传输中…"}</span>
+                {sending && (
+                  <div className="flex items-center gap-1.5">
+                    {p2pSnapshot.localPaused ? (
+                      <button
+                        type="button"
+                        onClick={() => p2pHandleRef.current?.resume()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        <Play className="h-3 w-3" />
+                        继续
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => p2pHandleRef.current?.pause()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        <Pause className="h-3 w-3" />
+                        暂停
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => p2pHandleRef.current?.cancel()}
+                      className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50"
+                    >
+                      <X className="h-3 w-3" />
+                      取消
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

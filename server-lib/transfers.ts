@@ -3,7 +3,16 @@ import path from "node:path"
 import crypto from "node:crypto"
 import { getDataDir } from "./settings.ts"
 
-export type RemoteDevice = { id: string; name: string; lastSeen: string }
+export type RemoteDevice = {
+  id: string
+  name: string
+  lastSeen: string
+  platform?: string
+  p2pPort?: number
+  p2pAddresses?: string[]
+  p2pDirect?: boolean
+  relayConnected?: boolean
+}
 export type Delivery = {
   token: string
   deviceId: string
@@ -72,14 +81,41 @@ function prune(state: TransferState) {
   return state
 }
 
-export async function heartbeatDevice(id: string, name: string, base?: string) {
+export interface HeartbeatDeviceParams {
+  id: string
+  name: string
+  platform?: string
+  p2pPort?: number
+  p2pAddresses?: string[]
+  p2pDirect?: boolean
+}
+
+export async function heartbeatDevice(params: HeartbeatDeviceParams, base?: string) {
+  const { id, name, platform, p2pPort, p2pAddresses, p2pDirect } = params
   if (!/^[a-f0-9-]{16,64}$/i.test(id)) throw new Error("Invalid device id")
   return withStateLock(async () => {
     const state = prune(await readState(base))
-    const device = {
+    const validPort =
+      typeof p2pPort === "number" && Number.isInteger(p2pPort) && p2pPort > 0 && p2pPort <= 65535
+        ? p2pPort
+        : undefined
+    const cleanAddresses = Array.isArray(p2pAddresses)
+      ? Array.from(
+          new Set(
+            p2pAddresses
+              .map((ip) => String(ip).trim())
+              .filter((ip) => /^(\d{1,3}\.){3}\d{1,3}$/.test(ip) && !ip.startsWith("127."))
+          )
+        ).slice(0, 8)
+      : undefined
+    const device: RemoteDevice = {
       id,
       name: name.slice(0, 80) || "Web Client",
       lastSeen: new Date().toISOString(),
+      ...(platform ? { platform: platform.slice(0, 24) } : {}),
+      ...(validPort ? { p2pPort: validPort } : {}),
+      ...(cleanAddresses && cleanAddresses.length > 0 ? { p2pAddresses: cleanAddresses } : {}),
+      ...(typeof p2pDirect === "boolean" ? { p2pDirect } : {}),
     }
     state.devices = [...state.devices.filter((item) => item.id !== id), device]
     await writeState(state, base)

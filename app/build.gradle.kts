@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.quickphoto"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.2.5"
+        versionCode = 9
+        versionName = "1.2.9"
     }
 
     buildTypes {

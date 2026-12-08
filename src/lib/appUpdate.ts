@@ -1,5 +1,5 @@
-export const APP_VERSION = "1.2.5"
-export const APP_BUILD = 7
+export const APP_VERSION = "1.2.9"
+export const APP_BUILD = 9
 export const DEFAULT_GITHUB_RELEASE_URL =
   "https://api.github.com/repos/gansxx/quick_photo/releases/latest"
 

@@ -76,6 +76,7 @@ private const val TRANSFER_DEVICE_ID = "transfer_device_id"
 private const val RECEIVE_SAVE_LOCATION = "receive_save_location"
 private const val GITHUB_RELEASE_URL = "github_release_url"
 private const val NETWORK_TIMEOUT_SECONDS = "network_timeout_seconds"
+private const val AUTO_ACCEPT_P2P = "auto_accept_p2p"
 
 private data class ExternalCameraApp(val component: ComponentName?, val label: String, val packageName: String? = null) {
   val preferenceValue: String? get() = component?.flattenToString()
@@ -125,6 +126,11 @@ fun QuickPhotoApp(
   var retentionLimit by remember { mutableIntStateOf(prefs.getInt(RETENTION_LIMIT, 3).coerceIn(1, 20)) }
   var retentionLocation by remember { mutableStateOf(PhotoRetentionLocation.fromPreference(prefs.getString(RETENTION_LOCATION, null))) }
   var receiveSaveLocation by remember { mutableStateOf(ReceiveSaveLocation.fromPreference(prefs.getString(RECEIVE_SAVE_LOCATION, null))) }
+  var autoAcceptP2p by remember { mutableStateOf(prefs.getBoolean(AUTO_ACCEPT_P2P, false)) }
+  val currentAutoAccept by rememberUpdatedState(autoAcceptP2p)
+  val currentReceiveLocation by rememberUpdatedState(receiveSaveLocation)
+  var activeP2pTransfer by remember { mutableStateOf<P2pActiveTransfer?>(null) }
+  var p2pRelayConnected by remember { mutableStateOf(false) }
   var testStatus by remember { mutableStateOf<String?>(null) }
   var reviewOpen by remember { mutableStateOf(false) }
   var photoUri by remember { mutableStateOf<Uri?>(null) }
@@ -137,6 +143,63 @@ fun QuickPhotoApp(
   val debugLogs by DebugLogger.logs.collectAsState()
   val scope = rememberCoroutineScope()
   val externalCameraApps = remember { findExternalCameraApps(context) }
+  val p2pSink = remember(context) { createAndroidP2pSink(context) { currentReceiveLocation } }
+  val p2pDirectServer = remember {
+    P2pDirectServer(
+      sink = p2pSink,
+      autoAcceptProvider = { currentAutoAccept },
+      onStateChange = { next ->
+        scope.launch(Dispatchers.Main) {
+          activeP2pTransfer = next
+        }
+      }
+    )
+  }
+  var p2pRelayClient by remember { mutableStateOf<P2pRelayClient?>(null) }
+  val p2pLanIps = remember { getLocalLanIpv4Addresses() }
+
+  DisposableEffect(p2pDirectServer) {
+    onDispose {
+      p2pDirectServer.stop()
+    }
+  }
+
+  DisposableEffect(host, port, transferDeviceId, networkTimeoutSeconds) {
+    val cfg = parseServerConfig(host, port)
+    val client = if (cfg != null) {
+      P2pRelayClient(
+        config = cfg,
+        deviceId = transferDeviceId,
+        timeoutSeconds = networkTimeoutSeconds,
+        sink = p2pSink,
+        autoAcceptProvider = { currentAutoAccept },
+        onConnectionChange = { connected ->
+          scope.launch(Dispatchers.Main) { p2pRelayConnected = connected }
+        },
+        onStateChange = { next ->
+          scope.launch(Dispatchers.Main) { activeP2pTransfer = next }
+        }
+      ).also { it.start() }
+    } else null
+    p2pRelayClient = client
+    onDispose {
+      client?.stop()
+      p2pRelayClient = null
+      p2pRelayConnected = false
+    }
+  }
+
+  LaunchedEffect(host, port, transferDeviceId, p2pDirectServer.port) {
+    while (true) {
+      val cfg = parseServerConfig(host, port)
+      if (cfg != null) {
+        withContext(Dispatchers.IO) {
+          registerDeviceHeartbeat(cfg, transferDeviceId, Build.MODEL ?: "Android", p2pDirectServer.port)
+        }
+      }
+      delay(20_000)
+    }
+  }
 
   val scannerOptions = remember {
     GmsDocumentScannerOptions.Builder()
@@ -396,6 +459,19 @@ fun QuickPhotoApp(
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.primary
           )
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            val lanText = p2pLanIps.firstOrNull()?.let { "$it:${p2pDirectServer.port}" } ?: "端口 ${p2pDirectServer.port}"
+            Text(
+              "LAN 点对点直连就绪：$lanText" + if (p2pRelayConnected) " · 内存直通备用已连" else "",
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
           Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
               onClick = {
@@ -583,7 +659,39 @@ fun QuickPhotoApp(
     Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
   }, { settingsOpen = false })
   if (BuildConfig.DEBUG && debugOpen) DebugLogDialog(debugLogs, { debugOpen = false })
-  if (receiverOpen) FileReceiverDialog(host, port, networkTimeoutSeconds, transferDeviceId, Build.MODEL ?: "Android", receiveSaveLocation, { receiverOpen = false })
+  if (receiverOpen) FileReceiverDialog(host, port, networkTimeoutSeconds, transferDeviceId, Build.MODEL ?: "Android", p2pDirectServer.port, receiveSaveLocation, { receiverOpen = false })
+  activeP2pTransfer?.let { transfer ->
+    P2pTransferDialog(
+      transfer = transfer,
+      autoAcceptP2p = autoAcceptP2p,
+      onToggleAutoAccept = { checked ->
+        autoAcceptP2p = checked
+        prefs.edit().putBoolean(AUTO_ACCEPT_P2P, checked).apply()
+      },
+      onAccept = {
+        if (transfer.mode == "direct") p2pDirectServer.acceptIncoming(transfer.transferId)
+        else p2pRelayClient?.acceptIncoming(transfer.transferId)
+      },
+      onReject = {
+        if (transfer.mode == "direct") p2pDirectServer.rejectIncoming(transfer.transferId)
+        else p2pRelayClient?.rejectIncoming(transfer.transferId)
+      },
+      onTogglePause = {
+        if (transfer.mode == "direct") p2pDirectServer.togglePause()
+        else p2pRelayClient?.togglePause()
+      },
+      onCancel = {
+        if (transfer.mode == "direct") p2pDirectServer.cancelTransfer()
+        else p2pRelayClient?.cancelTransfer()
+      },
+      onOpenFolder = { openReceiveFolder(context, receiveSaveLocation) },
+      onDismiss = {
+        if (transfer.mode == "direct") p2pDirectServer.clearFinished()
+        else p2pRelayClient?.clearFinished()
+        activeP2pTransfer = null
+      }
+    )
+  }
   if (clipboardOpen) ClipboardDialog(host, port, networkTimeoutSeconds, { clipboardOpen = false })
   if (updateOpen) UpdateDialog(updateCheckResult, updateChecking, updateDownloading, updateProgress, { checkUpdate(true) }, ::downloadAndInstall, { url ->
     try {
@@ -595,7 +703,7 @@ fun QuickPhotoApp(
 }
 
 @Composable
-private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds: Int, deviceId: String, deviceName: String, saveLocation: ReceiveSaveLocation, onDismiss: () -> Unit) {
+private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds: Int, deviceId: String, deviceName: String, p2pPort: Int, saveLocation: ReceiveSaveLocation, onDismiss: () -> Unit) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   var files by remember { mutableStateOf<List<RemoteDelivery>>(emptyList()) }
@@ -608,7 +716,7 @@ private fun FileReceiverDialog(host: String, port: String, networkTimeoutSeconds
     val config = configOrNull() ?: run { status = "服务器地址或端口无效"; return }
     status = "正在读取文件列表…"
     scope.launch {
-      val result = withContext(Dispatchers.IO) { heartbeatAndFetchInbox(config, deviceId, deviceName, networkTimeoutSeconds) }
+      val result = withContext(Dispatchers.IO) { heartbeatAndFetchInbox(config, deviceId, deviceName, networkTimeoutSeconds, p2pPort) }
       result.fold({ received -> files = received; status = "设备已在线 · 已读取 ${received.size} 个文件" }, { error -> status = "读取失败：${error.message ?: "网络错误"}" })
     }
   }
@@ -1290,10 +1398,55 @@ private fun cropPhoto(context: Context, uri: Uri, left: Float, top: Float, right
 
 private data class RemoteDelivery(val token: String, val name: String, val bytes: Long, val contentType: String)
 
-private fun heartbeatAndFetchInbox(config: ServerConfig, deviceId: String, deviceName: String, timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS): Result<List<RemoteDelivery>> = runCatching {
+private fun registerDeviceHeartbeat(
+  config: ServerConfig,
+  deviceId: String,
+  deviceName: String,
+  p2pPort: Int,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS
+) {
+  runCatching {
+    val client = createHttpClient(timeoutSeconds)
+    val lanIps = getLocalLanIpv4Addresses()
+    val jsonObj = org.json.JSONObject()
+      .put("id", deviceId)
+      .put("name", deviceName)
+      .put("platform", "android")
+      .put("p2pPort", p2pPort)
+      .put("p2pDirect", lanIps.isNotEmpty())
+    if (lanIps.isNotEmpty()) {
+      jsonObj.put("p2pHost", lanIps.first())
+      val arr = org.json.JSONArray()
+      lanIps.forEach { arr.put(it) }
+      jsonObj.put("p2pAddresses", arr)
+    }
+    val jsonBody = jsonObj.toString().toRequestBody("application/json".toMediaType())
+    client.newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices").post(jsonBody).build()).execute().close()
+  }
+}
+
+private fun heartbeatAndFetchInbox(
+  config: ServerConfig,
+  deviceId: String,
+  deviceName: String,
+  timeoutSeconds: Int = DEFAULT_NETWORK_TIMEOUT_SECONDS,
+  p2pPort: Int = 0
+): Result<List<RemoteDelivery>> = runCatching {
   val client = createHttpClient(timeoutSeconds)
-  val json = "{\"id\":${org.json.JSONObject.quote(deviceId)},\"name\":${org.json.JSONObject.quote(deviceName)}}"
-  val jsonBody = json.toRequestBody("application/json".toMediaType())
+  val lanIps = getLocalLanIpv4Addresses()
+  val jsonObj = org.json.JSONObject()
+    .put("id", deviceId)
+    .put("name", deviceName)
+    .put("platform", "android")
+    .put("p2pDirect", p2pPort > 0 && lanIps.isNotEmpty())
+  if (p2pPort > 0) jsonObj.put("p2pPort", p2pPort)
+  if (lanIps.isNotEmpty()) {
+    jsonObj.put("p2pHost", lanIps.first())
+    val arr = org.json.JSONArray()
+    lanIps.forEach { arr.put(it) }
+    jsonObj.put("p2pAddresses", arr)
+  }
+  val jsonBody = jsonObj.toString().toRequestBody("application/json".toMediaType())
   client.newCall(Request.Builder().url("http://${config.host}:${config.port}/api/devices").post(jsonBody).build()).execute().use { response ->
     if (!response.isSuccessful) error("设备登记 HTTP ${response.code}")
   }
@@ -1555,4 +1708,192 @@ private fun testServerHealth(config: ServerConfig, timeoutSeconds: Int = DEFAULT
 } catch (e: Exception) {
   DebugLogger.log("Server health check failed: ${e.javaClass.simpleName}")
   "无法连接服务器：${e.message ?: "网络错误"}"
+}
+
+private fun createAndroidP2pSink(
+  context: Context,
+  locationProvider: () -> ReceiveSaveLocation
+): P2pOutputSink = object : P2pOutputSink {
+  override fun open(name: String, mimeType: String): P2pWritableTarget? {
+    val safeName = name.substringAfterLast('/').substringAfterLast('\\')
+      .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+      .ifBlank { "file.bin" }
+    val location = locationProvider()
+    return try {
+      if (location == ReceiveSaveLocation.SYSTEM_DOWNLOADS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = android.content.ContentValues().apply {
+          put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+          put(MediaStore.Downloads.MIME_TYPE, mimeType)
+          put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Quick Photo")
+          put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        val out = resolver.openOutputStream(uri) ?: run {
+          resolver.delete(uri, null, null)
+          return null
+        }
+        object : P2pWritableTarget {
+          override val outputStream: java.io.OutputStream = out
+          override fun finalizeTarget(): String {
+            out.flush()
+            out.close()
+            resolver.update(
+              uri,
+              android.content.ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+              null,
+              null
+            )
+            return "系统下载/Quick Photo/$safeName"
+          }
+          override fun abortTarget() {
+            runCatching { out.close() }
+            runCatching { resolver.delete(uri, null, null) }
+          }
+        }
+      } else {
+        val folder = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Received").also { it.mkdirs() }
+        val targetFile = File(folder, safeName)
+        val fos = FileOutputStream(targetFile)
+        object : P2pWritableTarget {
+          override val outputStream: java.io.OutputStream = fos
+          override fun finalizeTarget(): String {
+            fos.flush()
+            fos.close()
+            return "应用专属存储/$safeName"
+          }
+          override fun abortTarget() {
+            runCatching { fos.close() }
+            runCatching { targetFile.delete() }
+          }
+        }
+      }
+    } catch (error: Throwable) {
+      DebugLogger.log("P2P sink open failed: ${error.message}")
+      null
+    }
+  }
+}
+
+@Composable
+private fun P2pTransferDialog(
+  transfer: P2pActiveTransfer,
+  autoAcceptP2p: Boolean,
+  onToggleAutoAccept: (Boolean) -> Unit,
+  onAccept: () -> Unit,
+  onReject: () -> Unit,
+  onTogglePause: () -> Unit,
+  onCancel: () -> Unit,
+  onOpenFolder: () -> Unit,
+  onDismiss: () -> Unit
+) {
+  val modeLabel = if (transfer.mode == "direct") "LAN 直连 P2P" else "零落盘内存流"
+  val speedText = if (transfer.speedBps > 0L) "${formatFileBytes(transfer.speedBps)}/s" else "计算中…"
+  val progress = if (transfer.totalBytes > 0L) {
+    (transfer.receivedBytes.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
+  } else 0f
+
+  AlertDialog(
+    onDismissRequest = {
+      if (transfer.phase == P2pTransferPhase.COMPLETED ||
+        transfer.phase == P2pTransferPhase.CANCELLED ||
+        transfer.phase == P2pTransferPhase.ERROR
+      ) {
+        onDismiss()
+      }
+    },
+    title = {
+      Text(
+        when (transfer.phase) {
+          P2pTransferPhase.OFFERING -> "收到点对点文件请求"
+          P2pTransferPhase.RECEIVING -> "正在点对点接收文件"
+          P2pTransferPhase.PAUSED -> "接收已暂停（流量控制）"
+          P2pTransferPhase.COMPLETED -> "点对点接收完成"
+          P2pTransferPhase.CANCELLED -> "传输已取消"
+          P2pTransferPhase.ERROR -> "接收发生错误"
+        },
+        fontWeight = FontWeight.SemiBold
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer,
+          shape = RoundedCornerShape(6.dp)
+        ) {
+          Text(
+            modeLabel,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer
+          )
+        }
+        Text(
+          transfer.name,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Medium,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis
+        )
+        Text(
+          "${formatFileBytes(transfer.totalBytes)} · ${transfer.mimeType}",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (transfer.phase == P2pTransferPhase.OFFERING) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = autoAcceptP2p, onCheckedChange = onToggleAutoAccept)
+            Text("以后自动接收局域网直连文件", style = MaterialTheme.typography.bodySmall)
+          }
+        } else if (transfer.phase == P2pTransferPhase.RECEIVING || transfer.phase == P2pTransferPhase.PAUSED) {
+          LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+          Text(
+            "${(progress * 100).toInt()}% · ${formatFileBytes(transfer.receivedBytes)} / ${formatFileBytes(transfer.totalBytes)} · $speedText",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary
+          )
+          Text(
+            "流控窗口：${formatFileBytes(transfer.windowBytes.toLong())}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+          )
+        } else if (transfer.phase == P2pTransferPhase.COMPLETED) {
+          Text(
+            "已保存至：${transfer.savedPath ?: "本地存储"}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary
+          )
+        } else {
+          Text(
+            transfer.errorMessage ?: "传输未能完成",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+          )
+        }
+      }
+    },
+    confirmButton = {
+      when (transfer.phase) {
+        P2pTransferPhase.OFFERING -> Button(onClick = onAccept) { Text("接受并保存") }
+        P2pTransferPhase.RECEIVING, P2pTransferPhase.PAUSED -> {
+          Button(onClick = onTogglePause) { Text(if (transfer.paused) "继续" else "暂停") }
+        }
+        P2pTransferPhase.COMPLETED -> {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onOpenFolder) { Text("打开文件夹") }
+            Button(onClick = onDismiss) { Text("完成") }
+          }
+        }
+        else -> Button(onClick = onDismiss) { Text("关闭") }
+      }
+    },
+    dismissButton = {
+      when (transfer.phase) {
+        P2pTransferPhase.OFFERING -> TextButton(onClick = onReject) { Text("拒绝") }
+        P2pTransferPhase.RECEIVING, P2pTransferPhase.PAUSED -> TextButton(onClick = onCancel) { Text("取消传输") }
+        else -> {}
+      }
+    }
+  )
 }

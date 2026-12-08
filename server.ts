@@ -25,6 +25,7 @@ import {
   initChunkSession,
   saveChunkPart,
 } from "./server-lib/chunkedUpload.ts"
+import { handleP2pRelayUpgrade, isRelayDeviceConnected } from "./server-lib/p2pRelay.ts"
 import { getDataDir, getServerSettings, type ServerSettings, updateServerSettings } from "./server-lib/settings.ts"
 
 const DEFAULT_PORT = 5008
@@ -241,15 +242,54 @@ app.post("/api/clipboard", async (req, res) => {
   }
 })
 
+function normalizeClientIpv4(raw?: string | null): string | null {
+  if (!raw) return null
+  const stripped = raw.trim().replace(/^::ffff:/i, "")
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(stripped) || stripped.startsWith("127.")) {
+    return null
+  }
+  return stripped
+}
+
 app.get("/api/devices", async (_, res) => {
-  res.json({ devices: await listDevices() })
+  const devices = (await listDevices()).map((device) => ({
+    ...device,
+    relayConnected: isRelayDeviceConnected(device.id),
+  }))
+  res.json({ devices })
 })
 
 app.post("/api/devices", async (req, res) => {
   try {
-    const body = (req.body ?? {}) as { id?: string; name?: string }
-    const device = await heartbeatDevice(body.id ?? "", body.name ?? "")
-    res.json({ device })
+    const body = (req.body ?? {}) as {
+      id?: string
+      name?: string
+      platform?: string
+      p2pHost?: string
+      p2pPort?: number
+      p2pAddresses?: string[]
+      p2pDirect?: boolean
+    }
+    const observedIp = normalizeClientIpv4(req.socket.remoteAddress)
+    const reportedAddresses = [
+      ...(observedIp ? [observedIp] : []),
+      ...(body.p2pHost ? [String(body.p2pHost)] : []),
+      ...(Array.isArray(body.p2pAddresses) ? body.p2pAddresses.map(String) : []),
+    ]
+    const device = await heartbeatDevice({
+      id: body.id ?? "",
+      name: body.name ?? "",
+      platform: body.platform ? String(body.platform) : undefined,
+      p2pPort: typeof body.p2pPort === "number" ? body.p2pPort : undefined,
+      p2pAddresses: reportedAddresses,
+      p2pDirect: typeof body.p2pDirect === "boolean" ? body.p2pDirect : undefined,
+    })
+    res.json({
+      device: {
+        ...device,
+        relayConnected: isRelayDeviceConnected(device.id),
+      },
+    })
   } catch (err) {
     debugError("api/devices", "Device heartbeat failed", err)
     res.status(400).json({ error: "设备登记失败" })
@@ -580,6 +620,13 @@ async function startServer() {
       })
     }, 10 * 60 * 1000)
     timer.unref()
+  })
+
+  server.on("upgrade", (req, socket, head) => {
+    const rawUrl = req.url ?? ""
+    if (rawUrl.startsWith("/api/p2p/relay")) {
+      handleP2pRelayUpgrade(req, socket, head)
+    }
   })
 
   server.on("error", (err: NodeJS.ErrnoException) => {

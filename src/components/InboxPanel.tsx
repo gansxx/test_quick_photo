@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Copy, Download, Inbox, RefreshCw, Wifi } from "lucide-react"
+import { Copy, Download, Inbox, Pause, Play, RefreshCw, Wifi, X } from "lucide-react"
 import type { ReceiveSaveLocation, RemoteDelivery } from "../lib/types"
 import type { ServerConfig } from "../lib/serverConfig"
 import { buildApiUrl, formatFileBytes, formatServerDisplay, serverTestStatus } from "../lib/serverConfig"
 import { DebugLogger } from "../lib/debugLogger"
 import { downloadBlobWithProgress, readJsonResponse, type TransferProgress } from "../lib/transfer"
+import {
+  createWebP2pReceiver,
+  type P2pIncomingSnapshot,
+  type WebP2pReceiverHandle,
+} from "../lib/p2pTransfer"
 
 interface InboxPanelProps {
   config: ServerConfig | null
@@ -26,8 +31,11 @@ export function InboxPanel({
   const [loading, setLoading] = useState(false)
   const [downloadingToken, setDownloadingToken] = useState<string | null>(null)
   const [downloadProgress, setDownloadProgress] = useState<TransferProgress | null>(null)
+  const [p2pConnected, setP2pConnected] = useState(false)
+  const [p2pIncoming, setP2pIncoming] = useState<P2pIncomingSnapshot | null>(null)
   const [previewText, setPreviewText] = useState<{ name: string; text: string } | null>(null)
   const activeRef = useRef(true)
+  const p2pReceiverRef = useRef<WebP2pReceiverHandle | null>(null)
 
   const refreshInbox = useCallback(async () => {
     if (!config) {
@@ -39,7 +47,7 @@ export function InboxPanel({
       const regRes = await fetch(buildApiUrl(config, "/api/devices"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: deviceId, name: deviceName }),
+        body: JSON.stringify({ id: deviceId, name: deviceName, platform: "web" }),
       })
       if (!regRes.ok) {
         const errParsed = await readJsonResponse<{ error?: string }>(regRes)
@@ -101,6 +109,54 @@ export function InboxPanel({
       controller.abort()
     }
   }, [config, deviceId, refreshInbox])
+
+  useEffect(() => {
+    if (!config) return
+    const receiver = createWebP2pReceiver({
+      config,
+      deviceId,
+      onConnectionChange: (connected) => {
+        if (activeRef.current) setP2pConnected(connected)
+      },
+      onTransferUpdate: (incoming) => {
+        if (!activeRef.current) return
+        setP2pIncoming(incoming)
+        if (incoming?.phase === "completed") {
+          setStatus(`P2P 零落盘接收完成：${incoming.name}`)
+        } else if (incoming?.phase === "error" && incoming.error) {
+          setStatus(`P2P 接收失败：${incoming.error}`)
+        }
+      },
+      onCompletedBlob: (name, mimeType, blob) => {
+        if (saveLocation === "app_storage" && mimeType.startsWith("text/")) {
+          void blob.text().then((text) => setPreviewText({ name, text }))
+          return
+        }
+        const objectUrl = URL.createObjectURL(blob)
+        const a = document.createElement("a")
+        a.href = objectUrl
+        a.download = name
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        URL.revokeObjectURL(objectUrl)
+      },
+    })
+    p2pReceiverRef.current = receiver
+    const heartbeatTimer = window.setInterval(() => {
+      void fetch(buildApiUrl(config, "/api/devices"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: deviceId, name: deviceName, platform: "web" }),
+      }).catch(() => undefined)
+    }, 30_000)
+    return () => {
+      window.clearInterval(heartbeatTimer)
+      receiver.close()
+      p2pReceiverRef.current = null
+      setP2pConnected(false)
+    }
+  }, [config, deviceId, deviceName, saveLocation])
 
   const handleTestConnection = async () => {
     if (!config) {
@@ -229,7 +285,89 @@ export function InboxPanel({
             />
           </label>
           <span className="text-xs text-slate-500">{status}</span>
+          <span
+            className={`ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+              p2pConnected ? "bg-emerald-50 text-emerald-700" : "bg-slate-200 text-slate-600"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                p2pConnected ? "bg-emerald-500" : "bg-slate-400"
+              }`}
+            />
+            {p2pConnected ? "P2P 零落盘通道就绪" : "P2P 通道连接中"}
+          </span>
         </div>
+
+        {p2pIncoming && (
+          <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/60 p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-900">
+                P2P 实时接收：{p2pIncoming.name}
+              </span>
+              <span className="text-slate-600 tabular-nums">
+                {p2pIncoming.speedBps > 0
+                  ? `${(p2pIncoming.speedBps / 1024 / 1024).toFixed(2)} MB/s`
+                  : p2pIncoming.phase === "paused"
+                    ? "已暂停"
+                    : "接收中…"}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-blue-100">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                style={{
+                  width: `${
+                    p2pIncoming.totalBytes > 0
+                      ? Math.min(
+                          100,
+                          Math.round((p2pIncoming.receivedBytes / p2pIncoming.totalBytes) * 100)
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 tabular-nums">
+              <span>
+                {formatFileBytes(p2pIncoming.receivedBytes)} /{" "}
+                {formatFileBytes(p2pIncoming.totalBytes)} · 流控窗口{" "}
+                {formatFileBytes(p2pIncoming.windowBytes)}
+              </span>
+              {(p2pIncoming.phase === "transferring" || p2pIncoming.phase === "paused") && (
+                <div className="flex items-center gap-1.5">
+                  {p2pIncoming.paused ? (
+                    <button
+                      type="button"
+                      onClick={() => p2pReceiverRef.current?.resume()}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Play className="h-3 w-3" />
+                      继续
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => p2pReceiverRef.current?.pause()}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Pause className="h-3 w-3" />
+                      暂停
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => p2pReceiverRef.current?.cancel()}
+                    className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50"
+                  >
+                    <X className="h-3 w-3" />
+                    取消
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {previewText && (
           <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/50 p-4">

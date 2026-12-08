@@ -64,6 +64,11 @@ export type RemoteDevice = {
   id: string
   name: string
   lastSeen: string
+  platform?: string
+  p2pPort?: number
+  p2pAddresses?: string[]
+  p2pDirect?: boolean
+  relayConnected?: boolean
 }
 
 export type RemoteDelivery = {
